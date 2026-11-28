@@ -1683,13 +1683,21 @@ try:
             sys.exit(1)
         if "ctx 0%" in t or "Auto mode" in t or "\n>" in t:
             break
-    time.sleep(0.5)
+    time.sleep(0.8)
+    os.write(master, b"\x1b")
+    read_for(0.5)
     buf.clear()
     os.write(master, b"/config\r")
-    t = read_for(2.0)
+    t = read_for(2.5)
+    if "Settings" not in t and "Search:" not in t:
+        os.write(master, b"\x1b")
+        read_for(0.4)
+        buf.clear()
+        os.write(master, b"/config\r")
+        t = read_for(2.5)
     buf.clear()
     os.write(master, b"Telemetry")
-    t = read_for(1.2)
+    t = read_for(1.4)
     ms = re.findall(r"Enable Telemetry\s+(on|off)", t)
     before = ms[-1] if ms else ""
     if not before:
