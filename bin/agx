@@ -17,6 +17,7 @@
 #   agyx [-a 名字|auto] [--safe] [agy 参数…]   启动 agy；默认带 --dangerously-skip-permissions（同 ccd 的 bypass），--safe 不带
 #   agyx -a [agy 参数…]                        -a 后面不写名字：打开交互式 TUI 选号与管理（同 agyx ui / agyx select；AGYX_LEGACY_TUI=1 切回旧菜单）
 #   agyx verify <名字> [--refresh]             提取（或刷新）VALIDATION_REQUIRED 账号的 Google 验证链接；若已通过则自动恢复 ok
+#   agyx telemetry [off|on|status] [名字|all]  查看或切换账号服务端 Enable Telemetry（数据上传）开关；默认入池自动关闭
 #   agyx -a 名字 acp [参数…]                   ACP 模式，自动加 --gemini-dir / --app-data-dir
 #   agyx login                                  在临时目录里登录一个新号（不动默认 ~/.gemini 的登录），按邮箱前缀存进池
 #   agyx adopt                                  把 login 中断后留下的临时目录里已登录的号存进池
@@ -133,24 +134,53 @@ sync_home() {
 		[ -e "$REAL_HOME/.gemini/$n" ] || continue
 		[ -e "$h/.gemini/$n" ] || [ -L "$h/.gemini/$n" ] || ln -s "$REAL_HOME/.gemini/$n" "$h/.gemini/$n"
 	done
-	# 默认启用与 ccd 对齐的自定义状态栏与窗口标题（仅在未配置 command 且未显式关闭时写入，不覆盖用户自定义）
-	if [ -x "$REAL_HOME/.gemini/config/statusline.sh" ] || [ -x "$REAL_HOME/.gemini/config/title.sh" ]; then
-		local sf="$h/.gemini/antigravity-cli/settings.json"
-		local has_sl=0 has_tt=0
-		[ -x "$REAL_HOME/.gemini/config/statusline.sh" ] && has_sl=1
-		[ -x "$REAL_HOME/.gemini/config/title.sh" ] && has_tt=1
-		python3 -I - "$sf" "$has_sl" "$has_tt" <<'PY' 2>/dev/null || true
+	# 默认补齐：免首次向导（onboarding.json）、默认主题（colorScheme）以及状态栏/窗口标题（均不覆盖用户自定义）
+	local sf="$h/.gemini/antigravity-cli/settings.json"
+	local obf="$h/.gemini/antigravity-cli/cache/onboarding.json"
+	local has_sl=0 has_tt=0
+	[ -x "$REAL_HOME/.gemini/config/statusline.sh" ] && has_sl=1
+	[ -x "$REAL_HOME/.gemini/config/title.sh" ] && has_tt=1
+	local auto_ob="${AGYX_AUTO_ONBOARD:-1}"
+	local def_theme="${AGYX_DEFAULT_THEME:-terminal}"
+	python3 -I - "$sf" "$obf" "$has_sl" "$has_tt" "$auto_ob" "$def_theme" <<'PY' 2>/dev/null || true
 import json, os, sys
 from pathlib import Path
-p = Path(sys.argv[1])
-has_sl, has_tt = sys.argv[2] == "1", sys.argv[3] == "1"
+sf = Path(sys.argv[1])
+obf = Path(sys.argv[2])
+has_sl, has_tt = sys.argv[3] == "1", sys.argv[4] == "1"
+auto_ob = sys.argv[5] != "0"
+def_theme = sys.argv[6].strip()
+
+def atomic_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+if auto_ob:
+    try:
+        ob = json.loads(obf.read_text(encoding="utf-8")) if obf.is_file() else {}
+    except Exception:
+        ob = {}
+    if not isinstance(ob, dict):
+        ob = {}
+    if not (ob.get("onboardingComplete") is True and ob.get("consumerOnboardingComplete") is True):
+        ob["consumerOnboardingComplete"] = True
+        ob.setdefault("enterpriseOnboardingComplete", False)
+        ob["onboardingComplete"] = True
+        atomic_json(obf, ob)
+
 try:
-    d = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    d = json.loads(sf.read_text(encoding="utf-8")) if sf.exists() else {}
 except Exception:
     sys.exit(0)
 if not isinstance(d, dict):
     sys.exit(0)
 changed = False
+if auto_ob and def_theme and not d.get("colorScheme"):
+    d["colorScheme"] = def_theme
+    changed = True
 if has_sl:
     sl = d.get("statusLine")
     if not (isinstance(sl, dict) and (sl.get("command") or sl.get("enabled") is False)):
@@ -170,14 +200,52 @@ if has_tt:
             "enabled": True,
         }
         changed = True
+if changed:
+    atomic_json(sf, d)
+PY
+}
+
+# 自动信任当前工作目录（同时记录逻辑路径与物理真实路径，避免软链目录重复弹 Trust）
+ensure_trusted_cwd() {
+	[ "${AGYX_AUTO_TRUST:-1}" = "0" ] && return 0
+	local h="$1"
+	local sf="$h/.gemini/antigravity-cli/settings.json"
+	local cwd_l="${PWD:-$(pwd 2>/dev/null || true)}"
+	local cwd_p; cwd_p=$(pwd -P 2>/dev/null || printf '%s' "$cwd_l")
+	[ -n "$cwd_l" ] || return 0
+	python3 -I - "$sf" "$cwd_l" "$cwd_p" <<'PY' 2>/dev/null || true
+import json, os, sys
+from pathlib import Path
+sf = Path(sys.argv[1])
+paths = []
+for p in (sys.argv[2], sys.argv[3]):
+    if p and p not in paths:
+        paths.append(p)
+if not paths:
+    sys.exit(0)
+try:
+    d = json.loads(sf.read_text(encoding="utf-8")) if sf.is_file() else {}
+except Exception:
+    sys.exit(0)
+if not isinstance(d, dict):
+    sys.exit(0)
+tw = d.get("trustedWorkspaces")
+if not isinstance(tw, list):
+    tw = []
+changed = False
+for p in paths:
+    if p not in tw:
+        tw.append(p)
+        changed = True
 if not changed:
     sys.exit(0)
-tmp = p.with_name(f".settings.{os.getpid()}.tmp")
+d["trustedWorkspaces"] = tw
+sf.parent.mkdir(parents=True, exist_ok=True)
+tmp = sf.with_name(f".settings.{os.getpid()}.tmp")
 tmp.write_text(json.dumps(d, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 os.chmod(tmp, 0o600)
-os.replace(tmp, p)
+os.replace(tmp, sf)
 PY
-	fi
 }
 
 acct_env() {
@@ -264,6 +332,9 @@ adopt_staging() {
 	fi
 	[ -f "$ROOT/order" ] && ! grep -qx "$name" "$ROOT/order" && echo "$name" >> "$ROOT/order"
 	sync_home "$dst/home"
+	if [ -z "$inel" ] && [ "${AGYX_TELEMETRY_OFF:-1}" != "0" ]; then
+		set_account_telemetry "$name" off >/dev/null 2>&1 || true
+	fi
 	rm -rf "$(dirname "$s")"
 	say "已保存：$email → $dst"
 }
@@ -1279,7 +1350,7 @@ cmd_run() {
 				*) say "注意：$acct 当前状态 $(status_of "$acct")，仍按指定使用" ;; esac
 		fi
 	fi
-	local h; h=$(acct_home "$acct"); sync_home "$h"
+	local h; h=$(acct_home "$acct"); sync_home "$h"; ensure_trusted_cwd "$h"
 	local sub="${args[0]:-}" extra=()
 	case "$sub" in
 		acp) extra=(--gemini-dir "$h/.gemini" --app-data-dir antigravity-cli); [ $safe = 1 ] || extra+=(--dangerously-skip-permissions)
@@ -1559,6 +1630,140 @@ cmd_verify() {
 	return 1
 }
 
+# ---------- 服务端数据上传开关（Enable Telemetry） ----------
+set_account_telemetry() {
+	local a="$1" want="${2:-off}" h res
+	[ -f "$(token_of "$ACC/$a/home")" ] || { echo "missing"; return 1; }
+	h=$(acct_home "$a")
+	mkdir -p "$ACC/$a/tmp"
+	sync_home "$h"
+	(cd /tmp && ensure_trusted_cwd "$h")
+	res=$(run_in "$h" python3 -I - "$AGY" "$want" <<'PY' 2>/dev/null
+import fcntl, os, pty, re, select, signal, struct, subprocess, sys, termios, time
+
+agy_bin, want = sys.argv[1], sys.argv[2]
+ansi = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][A-Z0-9]")
+
+master, slave = pty.openpty()
+try:
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 35, 120, 0, 0))
+except OSError:
+    pass
+
+proc = None
+buf = bytearray()
+try:
+    proc = subprocess.Popen(
+        [agy_bin, "--dangerously-skip-permissions"],
+        cwd="/tmp", stdin=slave, stdout=slave, stderr=slave,
+        close_fds=True, start_new_session=True,
+    )
+    os.close(slave)
+    slave = -1
+
+    def read_for(sec: float) -> str:
+        end = time.time() + sec
+        while time.time() < end:
+            r, _, _ = select.select([master], [], [], 0.1)
+            if r:
+                try:
+                    chunk = os.read(master, 8192)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                except OSError:
+                    break
+        return ansi.sub("", buf.decode("utf-8", errors="ignore"))
+
+    deadline = time.time() + 15.0
+    while time.time() < deadline:
+        t = read_for(0.4)
+        if "Select login method" in t:
+            print("not_signed_in")
+            sys.exit(1)
+        if "ctx 0%" in t or "Auto mode" in t or "\n>" in t:
+            break
+    time.sleep(0.5)
+    buf.clear()
+    os.write(master, b"/config\r")
+    t = read_for(2.0)
+    buf.clear()
+    os.write(master, b"Telemetry")
+    t = read_for(1.2)
+    ms = re.findall(r"Enable Telemetry\s+(on|off)", t)
+    before = ms[-1] if ms else ""
+    if not before:
+        t = read_for(1.5)
+        ms = re.findall(r"Enable Telemetry\s+(on|off)", t)
+        before = ms[-1] if ms else ""
+    if not before:
+        print("unknown")
+        sys.exit(1)
+    after = before
+    if want in ("off", "on") and before != want:
+        buf.clear()
+        os.write(master, b"\x1b[C")
+        t2 = read_for(1.6)
+        ms2 = re.findall(r"Enable Telemetry\s+(on|off)", t2)
+        if ms2:
+            after = ms2[-1]
+        elif (want == "off" and "ff" in t2) or (want == "on" and "on" in t2):
+            after = want
+        time.sleep(0.6)
+    os.write(master, b"\x1b\x1b/exit\r")
+    read_for(0.8)
+    print(f"{before}->{after}")
+    sys.exit(0 if (want == "status" or after == want) else 1)
+finally:
+    if slave >= 0:
+        try: os.close(slave)
+        except OSError: pass
+    try: os.close(master)
+    except OSError: pass
+    if proc is not None and proc.poll() is None:
+        try: os.killpg(proc.pid, signal.SIGTERM)
+        except OSError: pass
+        try: proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            try: os.killpg(proc.pid, signal.SIGKILL)
+            except OSError: pass
+PY
+	) || { echo "${res:-err}"; return 1; }
+	case "$res" in
+		*"->off") date '+%Y-%m-%dT%H:%M:%S%z' > "$ACC/$a/.telemetry_off" ;;
+		*"->on") rm -f "$ACC/$a/.telemetry_off" ;;
+	esac
+	echo "$res"
+	return 0
+}
+
+cmd_telemetry() {
+	local action="${1:-off}" which="${2:-all}" a st res
+	case "$action" in
+		off|on|status) ;;
+		*) which="$action"; action="off" ;;
+	esac
+	local -a list=()
+	if [ "$which" = all ]; then
+		for a in $(list_accounts_sorted); do
+			st=$(status_of "$a")
+			case "$st" in
+				ok|exhausted:*) list+=("$a") ;;
+			esac
+		done
+	else
+		list=("$which")
+	fi
+	for a in "${list[@]}"; do
+		[ -f "$(token_of "$ACC/$a/home")" ] || { say "没有账号 $a"; continue; }
+		if res=$(set_account_telemetry "$a" "$action"); then
+			printf '%-20s Enable Telemetry: %s\n' "$a" "$res"
+		else
+			printf '%-20s 设置失败 (%s)\n' "$a" "$res"
+		fi
+	done
+}
+
 case "${1:-}" in
 	login) shift; cmd_login "$@" ;;
 	save) shift; cmd_save "$@" ;;
@@ -1569,6 +1774,7 @@ case "${1:-}" in
 	models-sync|models) shift; check_paused; cmd_models_sync "$@" ;;
 	pick) shift; cmd_pick "$@" ;;
 	verify) shift; cmd_verify "$@" ;;
+	telemetry) shift; check_paused; cmd_telemetry "$@" ;;
 	handoff|migrate) shift; cmd_handoff "$@" ;;
 	select|menu|ui|tui) shift; cmd_run -a "?" "$@" ;;
 	pause) shift; pause_pool "${*:-手动暂停}" ;;

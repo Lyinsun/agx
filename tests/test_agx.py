@@ -491,6 +491,47 @@ printf 'Gemini Models\\tFive Hour Limit Remaining\\t100%%\\t{future}\\n'
         self.assertEqual(p.returncode, 0)
         self.assertEqual(picked.strip(), "beta_bad")
 
+    def test_auto_onboarding_theme_and_trust_cwd(self) -> None:
+        acc = make_account(self.pool, "acct_init", plan="Google AI Pro")
+        work_dir = self.tmp / "my_project"
+        work_dir.mkdir()
+        r = subprocess.run(
+            ["bash", str(AGX_BIN), "-a", "acct_init", "-p", "hi"],
+            cwd=str(work_dir),
+            env=self.base_env(),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        ob_path = acc / "home" / ".gemini" / "antigravity-cli" / "cache" / "onboarding.json"
+        sf_path = acc / "home" / ".gemini" / "antigravity-cli" / "settings.json"
+        self.assertTrue(ob_path.is_file())
+        ob = json.loads(ob_path.read_text(encoding="utf-8"))
+        self.assertTrue(ob.get("onboardingComplete"))
+        self.assertTrue(ob.get("consumerOnboardingComplete"))
+        cfg = json.loads(sf_path.read_text(encoding="utf-8"))
+        self.assertEqual(cfg.get("colorScheme"), "terminal")
+        self.assertIn(str(work_dir.resolve()), cfg.get("trustedWorkspaces", []))
+
+        # Respect existing user-chosen colorScheme and opt-out flags
+        cfg["colorScheme"] = "tokyo night"
+        sf_path.write_text(json.dumps(cfg) + "\n", encoding="utf-8")
+        other_dir = self.tmp / "untrusted_dir"
+        other_dir.mkdir()
+        r2 = subprocess.run(
+            ["bash", str(AGX_BIN), "-a", "acct_init", "-p", "hi"],
+            cwd=str(other_dir),
+            env=self.base_env({"AGYX_AUTO_TRUST": "0"}),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        cfg2 = json.loads(sf_path.read_text(encoding="utf-8"))
+        self.assertEqual(cfg2.get("colorScheme"), "tokyo night")
+        self.assertNotIn(str(other_dir.resolve()), cfg2.get("trustedWorkspaces", []))
+
 
 class AgxCompanionToolsTests(unittest.TestCase):
     def setUp(self) -> None:

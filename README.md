@@ -122,6 +122,9 @@ agx ls
 | `AGYX_COOLDOWN_MIN` | `15` | 触发 429 后该模型组的短冷却分钟数（`0` 关闭） |
 | `AGYX_REFRESH_MIN` | `30` | 额度缓存超过该分钟数时 `auto` 选号先自动刷新 `/usage`（`0` 关闭） |
 | `AGYX_PER_ACCOUNT` | `0` | 单账号并发上限（`0` 表示不限） |
+| `AGYX_AUTO_ONBOARD` / `AGYX_DEFAULT_THEME` | `1` / `terminal` | 自动跳过首次向导并设置默认主题（不覆盖用户自定义 `colorScheme`） |
+| `AGYX_AUTO_TRUST` | `1` | 启动前自动将当前目录（含软链物理路径）加入该账号 `trustedWorkspaces` |
+| `AGYX_TELEMETRY_OFF` | `1` | 新账号入池时自动关闭服务端 `Enable Telemetry`（也可用 `agx telemetry off all` 批量关闭存量号） |
 | `AGX_WEB_HOST` / `AGX_WEB_PORT` | `127.0.0.1` / `8789` | `agx-web` 监听地址与端口（默认拒绝 `0.0.0.0`） |
 
 ## 常用命令
@@ -151,6 +154,10 @@ agx plan [账号名|all]
 agx models-sync [账号名|all]
 # 提取（或在线刷新）VALIDATION_REQUIRED 账号的 Google 验证链接；若已通过则自动恢复 ok
 agx verify <账号名> [--refresh]
+
+# 批量关闭（或查看）所有可用账号的服务端 Enable Telemetry（数据上传）开关
+agx telemetry off [账号名|all]
+agx telemetry status [账号名|all]
 ```
 
 ### 2. 启动与选号
