@@ -40,9 +40,9 @@ agx pick --explain gemini-4-neon-high
 
 ## 界面预览
 
-### 交互式选号菜单（`agx -a`）
+### 交互式选号与运维 TUI（`agx -a` / `agx ui`）
 
-需要手动挑号时执行 `agx -a`：按 Ultra/Pro 加权剩余容量置顶排序，默认隐藏 `bad` 账号（按 `b` 切换显示），支持上下键 / 数字键快选与 `r` 键实时刷新单行额度：
+需要手动挑号或排查池内状态时执行 `agx -a`（或 `agx ui`）：零依赖 `curses` 交互界面，支持自适应宽窄屏防花屏、滚动视口、套餐着色、`LIVE` 活跃会话数、过滤（`Tab`/`1-5`）、模糊搜索（`/`）、排序（`s`）、异步刷新当前号（`r`）或批量补刷待补刷号（`R`）、验证链接弹窗（`v`）、日志查看（`l`）与状态切换（`x`）；设 `AGYX_LEGACY_TUI=1` 可随时切回原 Bash 菜单：
 
 ![agx -a 交互式选号菜单](docs/agx-menu.png)
 
@@ -64,10 +64,11 @@ agx pick --explain gemini-4-neon-high
 ```text
 agx/
 ├── bin/
-│   ├── agx                 # 核心 CLI（多账号隔离、轮转选号、交互菜单、handoff、模型目录缓存）
+│   ├── agx                 # 核心 CLI（多账号隔离、轮转选号、验证链接提取、handoff、模型目录缓存）
+│   ├── agx-tui             # 零依赖 curses 交互式 TUI（agx -a / agx ui：过滤、搜索、异步刷新、验证/日志弹窗）
 │   ├── agx-web             # 本地 Web 登录与隔离实测面板（默认仅监听 127.0.0.1 + token 鉴权）
 │   ├── agx-kaboo-sync      # 将各账号会话库软链同步到 ~/.gemini/antigravity-cli/conversations/
-│   └── agx-appeal-watch    # 隔离式异常/申诉账号定期存活巡检（可选接入自定义通知命令）
+│   └── agx-appeal-watch    # 隔离式异常/申诉账号定期存活巡检（恢复时自动落盘 usage.tsv 与 plan）
 ├── config/
 │   ├── statusline.sh       # Antigravity CLI 3 行状态栏（模型、上下文、TPS、5h/周额度、目录/分支）
 │   └── title.sh            # 终端窗口标题脚本
@@ -148,6 +149,8 @@ agx plan [账号名|all]
 
 # 缓存各账号的 agy models 可用模型目录（零 token，选号时自动跳过不支持目标模型的号）
 agx models-sync [账号名|all]
+# 提取（或在线刷新）VALIDATION_REQUIRED 账号的 Google 验证链接；若已通过则自动恢复 ok
+agx verify <账号名> [--refresh]
 ```
 
 ### 2. 启动与选号
@@ -159,8 +162,9 @@ agx [agy 参数...]
 # 不带 --dangerously-skip-permissions 启动
 agx --safe [agy 参数...]
 
-# 弹出交互式账号菜单（默认隐藏 bad 账号，按 b 展开/隐藏，按 r 刷新当前行额度）
+# 打开交互式 TUI 选号与管理面板（支持过滤/搜索/排序/异步刷新/验证链接/日志弹窗）
 agx -a [agy 参数...]
+agx ui [agy 参数...]
 
 # 指定账号启动
 agx -a <账号名> [agy 参数...]

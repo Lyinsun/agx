@@ -1,0 +1,1397 @@
+#!/usr/bin/env python3
+"""agx-tui — Zero-dependency curses interactive TUI for agx (-a / ui / select).
+
+Features:
+- Renders via /dev/tty and writes only the picked account name to stdout in --pick mode.
+- Accurate East-Asian display width alignment and responsive column hiding to prevent wrapping.
+- Asynchronous refresh for single account (r) or batch stale accounts (R) with real error feedback.
+- Built-in filters (usable / paid / stale / issues / all), search (/), sorting (s),
+  verification URL modal (v), recent log modal (l), status toggle (x), and pool pause toggle (p).
+- Never reads, logs, or prints OAuth token files.
+"""
+
+from __future__ import annotations
+
+import argparse
+import curses
+import datetime
+import math
+import os
+import pwd
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+def get_real_home() -> Path:
+    env_home = (os.environ.get("AGYX_REAL_HOME") or "").strip()
+    if env_home:
+        return Path(env_home)
+    try:
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        return Path.home()
+
+
+def load_config_env(real_home: Path) -> None:
+    cfg = Path(os.environ.get("AGX_CONFIG") or (real_home / ".config/agx/config.env"))
+    if not cfg.is_file():
+        return
+    try:
+        for ln in cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = ln.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            if s.startswith("export "):
+                s = s[7:].strip()
+            k, v = s.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            v = v.replace("$HOME", str(real_home)).replace("${HOME}", str(real_home))
+            if k and k not in os.environ:
+                os.environ[k] = v
+    except OSError:
+        pass
+
+
+REAL_HOME = get_real_home()
+load_config_env(REAL_HOME)
+POOL_ROOT = Path(os.environ.get("AGYX_ROOT") or (REAL_HOME / ".local/share/agy-pool"))
+ACC_DIR = POOL_ROOT / "accounts"
+
+
+def resolve_agx_bin() -> Path:
+    env_bin = (os.environ.get("AGYX_BIN") or "").strip()
+    if env_bin:
+        return Path(env_bin)
+    sibling = Path(__file__).resolve().parent / "agx"
+    if sibling.is_file():
+        return sibling
+    sibling_agyx = Path(__file__).resolve().parent / "agyx"
+    if sibling_agyx.is_file():
+        return sibling_agyx
+    found = shutil.which("agx") or shutil.which("agyx")
+    return Path(found) if found else sibling
+
+
+AGX_BIN = resolve_agx_bin()
+MIN_PCT = float(os.environ.get("AGYX_MIN_PCT", "2"))
+COOLDOWN_MIN = int(float(os.environ.get("AGYX_COOLDOWN_MIN", "15") or 0))
+W_ULTRA = float(os.environ.get("AGYX_ULTRA_WEIGHT", "20.0"))
+W_PRO = float(os.environ.get("AGYX_PRO_WEIGHT", "1.0"))
+
+FILTERS = [
+    ("usable", "可用"),
+    ("paid", "Ultra/Pro"),
+    ("stale", "待补刷"),
+    ("issues", "异常"),
+    ("all", "全部"),
+]
+
+SORTS = [
+    ("avail", "容量推荐"),
+    ("plan", "套餐优先"),
+    ("gemini", "Gemini额度"),
+    ("live", "空闲优先"),
+    ("name", "账号名"),
+]
+
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+
+def char_width(ch: str) -> int:
+    if not ch or ord(ch) < 32 or ord(ch) == 127:
+        return 0
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def str_width(s: str) -> int:
+    return sum(char_width(c) for c in s)
+
+
+def fit_text(s: str, width: int, align: str = "left") -> str:
+    if width <= 0:
+        return ""
+    s = s.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    w = str_width(s)
+    if w <= width:
+        pad = width - w
+        if align == "right":
+            return (" " * pad) + s
+        if align == "center":
+            lp = pad // 2
+            return (" " * lp) + s + (" " * (pad - lp))
+        return s + (" " * pad)
+    if width <= 1:
+        return "…"[:width]
+    out: list[str] = []
+    cur = 0
+    limit = width - 1
+    for ch in s:
+        cw = char_width(ch)
+        if cur + cw > limit:
+            break
+        out.append(ch)
+        cur += cw
+    res = "".join(out) + "…"
+    cur += 1
+    if cur < width:
+        res += " " * (width - cur)
+    return res
+
+
+def wrap_text(s: str, width: int) -> list[str]:
+    if width <= 4:
+        return [s]
+    lines: list[str] = []
+    for raw in s.splitlines() or [""]:
+        if not raw:
+            lines.append("")
+            continue
+        buf: list[str] = []
+        cur = 0
+        for ch in raw:
+            cw = char_width(ch)
+            if cur + cw > width and buf:
+                lines.append("".join(buf))
+                buf = [ch]
+                cur = cw
+            else:
+                buf.append(ch)
+                cur += cw
+        if buf:
+            lines.append("".join(buf))
+    return lines
+
+
+def safe_addstr(win: Any, y: int, x: int, text: str, attr: int = 0) -> None:
+    try:
+        max_y, max_x = win.getmaxyx()
+        if y < 0 or y >= max_y or x < 0 or x >= max_x:
+            return
+        avail = max_x - x - (1 if y == max_y - 1 else 0)
+        if avail <= 0:
+            return
+        clipped = fit_text(text, avail) if str_width(text) > avail else text
+        win.addstr(y, x, clipped, attr)
+    except curses.error:
+        pass
+
+
+def group_of(model: str) -> tuple[str, str]:
+    low = (model or "").lower()
+    if "claude" in low or "gpt" in low:
+        return "Claude and GPT models", "claude"
+    if "argon" in low:
+        return "Argon", "argon"
+    return "Gemini Models", "gemini"
+
+
+def read_first_line(p: Path) -> str:
+    try:
+        lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+        return lines[0].strip() if lines else ""
+    except OSError:
+        return ""
+
+
+def plan_short_and_weight(plan_raw: str) -> tuple[str, float, int]:
+    low = plan_raw.lower()
+    if "ultra" in low:
+        return "Ultra", W_ULTRA, 0
+    if "pro" in low:
+        return "Pro", W_PRO, 1
+    if "plus" in low:
+        return "Plus", W_PRO, 2
+    if "enterprise" in low:
+        return "Ent", W_PRO, 2
+    if "team" in low or "business" in low:
+        return "Team", W_PRO, 2
+    if "free" in low or "standard" in low or "starter" in low:
+        return "Free", 0.2, 4
+    return "-", 0.8, 3
+
+
+def count_live_processes() -> dict[str, int]:
+    counts: dict[str, int] = {}
+    prefixes = {str(ACC_DIR.resolve()).rstrip("/") + "/", str(ACC_DIR).rstrip("/") + "/"}
+    try:
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+            try:
+                cmd = Path(entry.path, "cmdline").read_bytes().split(b"\0")
+                if not cmd or not cmd[0]:
+                    continue
+                if os.path.basename(cmd[0].decode("utf-8", errors="ignore")) != "agy":
+                    continue
+                env_b = Path(entry.path, "environ").read_bytes().split(b"\0")
+                home_val = ""
+                for kv in env_b:
+                    if kv.startswith(b"HOME="):
+                        home_val = kv[5:].decode("utf-8", errors="ignore")
+                        break
+                if not home_val:
+                    continue
+                for pfx in prefixes:
+                    if home_val.startswith(pfx):
+                        acct = home_val[len(pfx):].split("/", 1)[0]
+                        if acct:
+                            counts[acct] = counts.get(acct, 0) + 1
+                        break
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return counts
+
+
+def fmt_age(ts: float | None, now_s: float) -> str:
+    if not ts:
+        return "未读"
+    diff = max(0, int(now_s - ts))
+    if diff < 60:
+        return "刚刚"
+    if diff < 3600:
+        return f"{diff // 60}m"
+    if diff < 86400:
+        return f"{diff // 3600}h"
+    return f"{diff // 86400}d"
+
+
+def fmt_reset(iso_str: str, now_dt: datetime.datetime) -> str:
+    if not iso_str or iso_str.startswith("1970-"):
+        return "-"
+    try:
+        dt = datetime.datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+    except ValueError:
+        return iso_str
+    if dt <= now_dt:
+        return "已重置"
+    local_dt = dt.astimezone()
+    delta = dt - now_dt
+    mins = int(delta.total_seconds() // 60)
+    if mins < 60:
+        return f"{mins}m后 ({local_dt.strftime('%H:%M')})"
+    hours = mins // 60
+    if hours < 24:
+        return f"{hours}h{mins % 60}m ({local_dt.strftime('%H:%M')})"
+    return local_dt.strftime("%m-%d %H:%M")
+
+
+def check_proxy_alive() -> tuple[bool, str]:
+    proxy = (os.environ.get("AGYX_PROXY") or "keep").strip()
+    if proxy == "keep":
+        eff = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or os.environ.get("ALL_PROXY") or ""
+        if not eff:
+            return True, "keep(直连)"
+        proxy = eff
+    m = re.search(r"://([^:/]+):(\d+)", proxy)
+    if not m:
+        return True, proxy[:18]
+    host, port = m.group(1), int(m.group(2))
+    label = f"{host}:{port}"
+    try:
+        with socket.create_connection((host, port), timeout=0.15):
+            return True, label
+    except OSError:
+        return False, label
+
+
+@dataclass
+class AccountInfo:
+    name: str
+    idx: int
+    email: str
+    plan_raw: str
+    plan_short: str
+    plan_rank: int
+    weight: float
+    status_raw: str
+    status_kind: str
+    status_short: str
+    g5: float | None = None
+    gw: float | None = None
+    c5: float | None = None
+    cw: float | None = None
+    g5_reset: str = ""
+    gw_reset: str = ""
+    c5_reset: str = ""
+    cw_reset: str = ""
+    usage_mtime: float | None = None
+    last_used: int = 0
+    cooldown_min_left: int = 0
+    live: int = 0
+    score: float = 0.5
+    avail: float = 0.0
+    usable: bool = True
+    is_bad: bool = False
+    is_stale: bool = False
+    error_hint: str = ""
+    validation_url: str = ""
+    validation_log: str = ""
+    raw_usage_lines: list[str] = field(default_factory=list)
+
+
+def scan_latest_log_hints(acct_dir: Path) -> tuple[str, str, str]:
+    log_dir = acct_dir / "home/.gemini/antigravity-cli/log"
+    if not log_dir.is_dir():
+        return "", "", ""
+    try:
+        files = sorted(log_dir.glob("cli-*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return "", "", ""
+    hint = ""
+    val_url = ""
+    val_log = ""
+    for f in files[:2]:
+        try:
+            txt = f.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if not val_url:
+            ms = re.findall(r'"validation_url"\s*:\s*"([^"]+)"', txt)
+            if ms:
+                val_url = ms[-1]
+                val_log = f.name
+        if not hint:
+            if "invalid_grant" in txt:
+                hint = "OAuth Token 已失效 (invalid_grant)，需重新 agx login"
+            elif "VALIDATION_REQUIRED" in txt or "Verify your account to continue" in txt:
+                hint = "需 Google 身份验证 (403 VALIDATION_REQUIRED)，按 v 获取验证链接"
+            elif "TOS_VIOLATION" in txt or "violation of Terms of Service" in txt:
+                hint = "触发 TOS_VIOLATION，暂勿使用"
+            elif "valid license of this product" in txt or "SUBSCRIPTION_REQUIRED" in txt:
+                hint = "无有效许可 / 需订阅 (SUBSCRIPTION_REQUIRED)"
+            elif "not currently available in your location" in txt:
+                hint = "所在地区不支持"
+            elif "18 years old" in txt or "verified your age" in txt:
+                hint = "账号年龄未验证"
+            elif "RESOURCE_EXHAUSTED" in txt or "(code 429)" in txt:
+                hint = "最近日志出现 429 / 额度用尽"
+        if hint and val_url:
+            break
+    return hint, val_url, val_log
+
+
+def list_ordered_account_names() -> list[str]:
+    names: list[str] = []
+    seen: set[str] = set()
+    order_file = POOL_ROOT / "order"
+    if order_file.is_file():
+        for ln in order_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            a = ln.strip()
+            if a and a not in seen and (ACC_DIR / a / "home/.gemini/antigravity-cli/antigravity-oauth-token").is_file():
+                names.append(a)
+                seen.add(a)
+    if ACC_DIR.is_dir():
+        for d in sorted(ACC_DIR.iterdir()):
+            if d.is_dir() and d.name not in seen and (d / "home/.gemini/antigravity-cli/antigravity-oauth-token").is_file():
+                names.append(d.name)
+                seen.add(d.name)
+    return names
+
+
+def load_accounts(model: str = "") -> tuple[list[AccountInfo], str, str]:
+    now_dt = datetime.datetime.now(datetime.timezone.utc)
+    now_s = now_dt.timestamp()
+    gname, gkey = group_of(model)
+    live_map = count_live_processes()
+    names = list_ordered_account_names()
+    paused_file = POOL_ROOT / "PAUSED"
+    paused_reason = read_first_line(paused_file) if paused_file.is_file() else ""
+
+    items: list[AccountInfo] = []
+    for idx, a in enumerate(names):
+        d = ACC_DIR / a
+        email = read_first_line(d / "email") or f"{a}@example.com"
+        st_raw = read_first_line(d / "status") or "ok"
+        plan_raw = read_first_line(d / "plan")
+        pshort, weight, prank = plan_short_and_weight(plan_raw)
+
+        if st_raw == "ok":
+            st_kind, st_short = "ok", "ok"
+            is_bad = False
+        elif st_raw.startswith("exhausted:"):
+            st_kind = "exhausted"
+            parts = st_raw.split(":")
+            eg = parts[1] if len(parts) > 1 and parts[1] in ("gemini", "claude", "argon", "all") else "all"
+            st_short = f"耗尽:{eg}"
+            is_bad = False
+        else:
+            st_kind = "bad"
+            is_bad = True
+            parts = st_raw.split(":")
+            reason = parts[1] if len(parts) > 1 else st_raw
+            if "需账号验证" in reason:
+                st_short = "bad:需验证"
+            elif "token失效" in reason:
+                st_short = "bad:Token失效"
+            elif "TOS" in reason or "Terms of Service" in reason:
+                st_short = "bad:TOS"
+            elif "license" in reason:
+                st_short = "bad:无许可"
+            elif "地区" in reason:
+                st_short = "bad:地区"
+            elif "年龄" in reason:
+                st_short = "bad:年龄"
+            elif "手动禁用" in reason:
+                st_short = "bad:禁用"
+            else:
+                st_short = f"bad:{reason[:6]}"
+
+        cd_left = 0
+        if COOLDOWN_MIN > 0:
+            for cname in ("last_429", "last_429.all", f"last_429.{gkey}"):
+                cf = d / cname
+                if cf.is_file():
+                    raw_ts = re.sub(r"[^0-9]", "", read_first_line(cf))
+                    if raw_ts:
+                        rem = int(raw_ts) + COOLDOWN_MIN * 60 - int(now_s)
+                        if rem > 0:
+                            cd_left = max(cd_left, (rem + 59) // 60)
+
+        uf = d / "usage.tsv"
+        g5 = gw = c5 = cw = None
+        g5_r = gw_r = c5_r = cw_r = ""
+        usage_mtime = None
+        raw_usage: list[str] = []
+        target_vals: list[float] = []
+        quota_exhausted = False
+        if uf.is_file():
+            try:
+                usage_mtime = uf.stat().st_mtime
+                for ln in uf.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    p = ln.split("\t")
+                    if len(p) < 4:
+                        continue
+                    raw_usage.append(ln)
+                    grp, win_name, pct_s, reset_s = p[0], p[1], p[2], p[3]
+                    try:
+                        pct = float(pct_s.rstrip("%"))
+                        reset_dt = datetime.datetime.fromisoformat(reset_s.replace("Z", "+00:00"))
+                    except ValueError:
+                        continue
+                    eff_pct = 100.0 if reset_dt <= now_dt else max(0.0, min(100.0, pct))
+                    if grp.startswith("Gemini"):
+                        if win_name.startswith("Five"):
+                            g5, g5_r = eff_pct, reset_s
+                        else:
+                            gw, gw_r = eff_pct, reset_s
+                    elif grp.startswith("Claude"):
+                        if win_name.startswith("Five"):
+                            c5, c5_r = eff_pct, reset_s
+                        else:
+                            cw, cw_r = eff_pct, reset_s
+                    if grp == gname:
+                        target_vals.append(eff_pct / 100.0)
+                        if reset_dt > now_dt and pct <= MIN_PCT:
+                            quota_exhausted = True
+            except OSError:
+                pass
+
+        score = min(target_vals) if target_vals else 0.5
+        live = live_map.get(a, 0)
+        avail = (weight * score) / (1.0 + live)
+        try:
+            last_used = int(re.sub(r"[^0-9]", "", read_first_line(d / "last_used")) or "0")
+        except ValueError:
+            last_used = 0
+
+        st_blocks = False
+        if st_kind == "exhausted":
+            parts = st_raw.split(":")
+            eg = parts[1] if len(parts) > 1 and parts[1] in ("gemini", "claude", "argon", "all") else "all"
+            if eg == "all" or not model or eg == gkey:
+                st_mtime = (d / "status").stat().st_mtime if (d / "status").is_file() else 0
+                if not (usage_mtime and usage_mtime > st_mtime):
+                    st_blocks = True
+        usable_flag = (not is_bad) and (not st_blocks) and (cd_left == 0) and (not quota_exhausted)
+        is_stale = (not is_bad) and (
+            pshort == "-" or usage_mtime is None or (now_s - usage_mtime) > 12 * 3600
+        )
+
+        hint, val_url, val_log = ("", "", "")
+        if is_bad or st_kind == "exhausted" or usage_mtime is None:
+            hint, val_url, val_log = scan_latest_log_hints(d)
+
+        items.append(
+            AccountInfo(
+                name=a,
+                idx=idx,
+                email=email,
+                plan_raw=plan_raw,
+                plan_short=pshort,
+                plan_rank=prank,
+                weight=weight,
+                status_raw=st_raw,
+                status_kind=st_kind,
+                status_short=f"冷却{cd_left}m" if (cd_left > 0 and not is_bad) else st_short,
+                g5=g5,
+                gw=gw,
+                c5=c5,
+                cw=cw,
+                g5_reset=g5_r,
+                gw_reset=gw_r,
+                c5_reset=c5_r,
+                cw_reset=cw_r,
+                usage_mtime=usage_mtime,
+                last_used=last_used,
+                cooldown_min_left=cd_left,
+                live=live,
+                score=score,
+                avail=avail,
+                usable=usable_flag,
+                is_bad=is_bad,
+                is_stale=is_stale,
+                error_hint=hint,
+                validation_url=val_url,
+                validation_log=val_log,
+                raw_usage_lines=raw_usage,
+            )
+        )
+
+    def avail_bucket(v: float) -> int:
+        return int(round(math.log(v) / math.log(1.05))) if v > 1e-6 else -10**9
+
+    usable_ranked = sorted(
+        [x for x in items if x.usable],
+        key=lambda r: (-avail_bucket(r.avail), r.last_used, r.idx),
+    )
+    auto_pick = usable_ranked[0].name if usable_ranked else "-"
+    return items, auto_pick, paused_reason
+
+
+def sort_accounts(items: list[AccountInfo], sort_key: str) -> list[AccountInfo]:
+    def avail_bucket(v: float) -> int:
+        return int(round(math.log(v) / math.log(1.05))) if v > 1e-6 else -10**9
+
+    if sort_key == "plan":
+        return sorted(items, key=lambda r: (0 if r.usable else (1 if not r.is_bad else 2), r.plan_rank, -r.avail, r.name))
+    if sort_key == "gemini":
+        def g_val(r: AccountInfo) -> float:
+            vals = [v for v in (r.g5, r.gw) if v is not None]
+            return min(vals) if vals else -1.0
+        return sorted(items, key=lambda r: (0 if r.usable else (1 if not r.is_bad else 2), -g_val(r), r.plan_rank, r.name))
+    if sort_key == "live":
+        return sorted(items, key=lambda r: (0 if r.usable else (1 if not r.is_bad else 2), r.live, -r.avail, r.name))
+    if sort_key == "name":
+        return sorted(items, key=lambda r: (0 if not r.is_bad else 1, r.name))
+    return sorted(
+        items,
+        key=lambda r: (
+            0 if r.usable else (1 if not r.is_bad else 2),
+            -avail_bucket(r.avail),
+            r.last_used,
+            r.idx,
+        ),
+    )
+
+
+def filter_accounts(items: list[AccountInfo], flt: str, query: str) -> list[AccountInfo]:
+    q = query.strip().lower()
+    out: list[AccountInfo] = []
+    for r in items:
+        if flt == "usable" and r.is_bad:
+            continue
+        elif flt == "paid" and (r.is_bad or r.plan_short not in ("Ultra", "Pro", "Plus", "Ent", "Team")):
+            continue
+        elif flt == "stale" and not r.is_stale:
+            continue
+        elif flt == "issues" and r.usable:
+            continue
+        if q:
+            hay = f"{r.name} {r.email} {r.plan_short} {r.status_raw} {r.error_hint}".lower()
+            if q not in hay:
+                continue
+        out.append(r)
+    return out
+
+
+def run_agx_usage(acct: str) -> tuple[bool, str]:
+    try:
+        r = subprocess.run(
+            [str(AGX_BIN), "usage", acct],
+            cwd="/tmp",
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=50,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"{acct} 刷新超时 (50s)"
+    except Exception as e:
+        return False, f"{acct} 执行失败: {e}"
+    combined = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+    if r.returncode == 0 and "读额度失败" not in combined:
+        return True, f"{acct} 额度与套餐已刷新"
+    hint, _, _ = scan_latest_log_hints(ACC_DIR / acct)
+    if hint:
+        return False, f"{acct} 失败: {hint}"
+    first_err = next((ln.strip() for ln in combined.splitlines() if ln.strip()), f"rc={r.returncode}")
+    return False, f"{acct} 失败: {first_err[:70]}"
+
+
+def run_agx_verify(acct: str, refresh: bool = True) -> tuple[bool, str]:
+    cmd = [str(AGX_BIN), "verify", acct]
+    if refresh:
+        cmd.append("--refresh")
+    try:
+        r = subprocess.run(
+            cmd,
+            cwd="/tmp",
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=50,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"{acct} 验证探测超时 (50s)"
+    except Exception as e:
+        return False, f"{acct} 执行失败: {e}"
+    txt = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+    if "已通过验证" in txt:
+        return True, f"{acct} 已通过验证，状态已自动恢复为 ok"
+    if "validation_url" in txt or "https://accounts.google.com" in txt:
+        return True, f"{acct} 已提取最新验证链接"
+    return False, (txt.splitlines()[-1][:70] if txt else f"rc={r.returncode}")
+
+
+def read_account_log_tail(acct: str, max_lines: int = 80) -> tuple[str, list[str]]:
+    log_dir = ACC_DIR / acct / "home/.gemini/antigravity-cli/log"
+    if not log_dir.is_dir():
+        return "(无日志目录)", ["该账号尚未产生日志。"]
+    files = sorted(log_dir.glob("cli-*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not files:
+        return "(无日志文件)", ["该账号尚未产生 cli-*.log。"]
+    f = files[0]
+    try:
+        raw_lines = f.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError as e:
+        return f.name, [f"读取失败: {e}"]
+    key_re = re.compile(
+        r"^[WE]\d{4}|authenticated|VALIDATION_REQUIRED|Verify your account|validation_url|"
+        r"invalid_grant|RESOURCE_EXHAUSTED|403|429|ineligible|Eligibility|quota|TOS_VIOLATION"
+    )
+    filtered = [ln for ln in raw_lines if key_re.search(ln)]
+    if not filtered:
+        filtered = raw_lines[-max_lines:]
+    return f.name, filtered[-max_lines:]
+
+
+class AgxTui:
+    def __init__(self, model: str = "", pick_mode: bool = True) -> None:
+        self.model = model
+        self.pick_mode = pick_mode
+        self.filter_idx = 0
+        self.sort_idx = 0
+        self.search_query = ""
+        self.search_mode = False
+        self.sel_idx = 0
+        self.scroll_top = 0
+        self.selected_name: str | None = None
+
+        self.all_accounts: list[AccountInfo] = []
+        self.view_accounts: list[AccountInfo] = []
+        self.auto_pick = "-"
+        self.paused_reason = ""
+        self.proxy_ok, self.proxy_label = check_proxy_alive()
+
+        self.lock = threading.Lock()
+        self.busy = False
+        self.busy_msg = ""
+        self.cancel_batch = False
+        self.toast_msg = ""
+        self.toast_ok = True
+        self.toast_until = 0.0
+        self.spinner_i = 0
+
+        self.modal: str | None = None
+        self.modal_title = ""
+        self.modal_lines: list[str] = []
+        self.modal_scroll = 0
+        self.modal_acct = ""
+
+        self.reload_data(preserve_name=None)
+
+    def reload_data(self, preserve_name: str | None = None) -> None:
+        if preserve_name is None and 0 <= self.sel_idx < len(self.view_accounts):
+            preserve_name = self.view_accounts[self.sel_idx].name
+        items, auto_pick, paused = load_accounts(self.model)
+        self.all_accounts = items
+        self.auto_pick = auto_pick
+        self.paused_reason = paused
+        self.proxy_ok, self.proxy_label = check_proxy_alive()
+        self.rebuild_view(preserve_name)
+
+    def rebuild_view(self, preserve_name: str | None = None) -> None:
+        flt = FILTERS[self.filter_idx][0]
+        skey = SORTS[self.sort_idx][0]
+        filtered = filter_accounts(self.all_accounts, flt, self.search_query)
+        self.view_accounts = sort_accounts(filtered, skey)
+        if preserve_name:
+            for i, a in enumerate(self.view_accounts):
+                if a.name == preserve_name:
+                    self.sel_idx = i
+                    break
+        if not self.view_accounts:
+            self.sel_idx = 0
+            self.scroll_top = 0
+        else:
+            self.sel_idx = max(0, min(self.sel_idx, len(self.view_accounts) - 1))
+
+    def current_account(self) -> AccountInfo | None:
+        if 0 <= self.sel_idx < len(self.view_accounts):
+            return self.view_accounts[self.sel_idx]
+        return None
+
+    def set_toast(self, msg: str, ok: bool = True, duration: float = 8.0) -> None:
+        with self.lock:
+            self.toast_msg = msg
+            self.toast_ok = ok
+            self.toast_until = time.time() + duration
+
+    def start_single_refresh(self, acct: str) -> None:
+        with self.lock:
+            if self.busy:
+                return
+            self.busy = True
+            self.busy_msg = f"正在刷新 {acct} 的额度与套餐…"
+            self.cancel_batch = False
+
+        def worker() -> None:
+            ok, msg = run_agx_usage(acct)
+            with self.lock:
+                self.busy = False
+                self.busy_msg = ""
+                self.toast_msg = msg
+                self.toast_ok = ok
+                self.toast_until = time.time() + 10.0
+            self.reload_data(preserve_name=acct)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def start_batch_refresh(self) -> None:
+        targets = [a.name for a in self.all_accounts if a.is_stale]
+        if not targets:
+            self.set_toast("所有可用账号均有较新缓存，无需补刷", ok=True, duration=5.0)
+            return
+        with self.lock:
+            if self.busy:
+                return
+            self.busy = True
+            self.cancel_batch = False
+            self.busy_msg = f"准备批量补刷 {len(targets)} 个待补刷账号…"
+
+        def worker() -> None:
+            ok_cnt = 0
+            fail_cnt = 0
+            total = len(targets)
+            for idx, acct in enumerate(targets, 1):
+                with self.lock:
+                    if self.cancel_batch:
+                        break
+                    self.busy_msg = f"批量补刷 ({idx}/{total}): {acct}（按 c 取消）"
+                ok, _ = run_agx_usage(acct)
+                if ok:
+                    ok_cnt += 1
+                else:
+                    fail_cnt += 1
+                self.reload_data()
+                if idx < total:
+                    for _ in range(20):
+                        with self.lock:
+                            if self.cancel_batch:
+                                break
+                        time.sleep(0.1)
+            with self.lock:
+                cancelled = self.cancel_batch
+                self.busy = False
+                self.busy_msg = ""
+                self.toast_msg = (
+                    f"批量补刷已取消（成功 {ok_cnt} / 失败 {fail_cnt}）"
+                    if cancelled
+                    else f"批量补刷完成：成功 {ok_cnt} 个，失败 {fail_cnt} 个"
+                )
+                self.toast_ok = fail_cnt == 0
+                self.toast_until = time.time() + 12.0
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def open_verify_modal(self, acct_obj: AccountInfo) -> None:
+        self.modal = "verify"
+        self.modal_acct = acct_obj.name
+        self.modal_scroll = 0
+        self.modal_title = f"账号验证 / 诊断：{acct_obj.name} ({acct_obj.email})"
+        lines = [
+            f"当前状态：{acct_obj.status_raw}",
+            f"套餐缓存：{acct_obj.plan_raw or '未知 (-)'}",
+            "",
+        ]
+        if acct_obj.validation_url:
+            lines.extend([
+                f"最新验证链接（来源 {acct_obj.validation_log}）：",
+                acct_obj.validation_url,
+                "",
+                "操作步骤：",
+                f"  1. 浏览器登录 {acct_obj.email}",
+                "  2. 打开上方验证链接完成校验（跳到 auth_success_gemini 即完成）",
+                "  3. 回到此界面按 r 刷新（或运行 agx usage " + acct_obj.name + "）自动恢复 ok",
+                "",
+                "提示：如果链接已过期，按 f 立即在线刷新一条新链接（若已通过会直接转 ok）。",
+            ])
+        elif "token失效" in acct_obj.status_raw or "invalid_grant" in acct_obj.error_hint:
+            lines.extend([
+                "原因：OAuth Refresh Token 已失效（invalid_grant）。",
+                "修复方法：退出后运行 agx login 重新登录该账号，脚本会自动备份旧凭据并覆盖。",
+            ])
+        else:
+            lines.extend([
+                f"诊断摘要：{acct_obj.error_hint or '日志中未发现 validation_url'}",
+                "",
+                "按 f 可在线探测一次（隔离模式，不暂停整池）以获取最新验证链接或确认是否恢复。",
+            ])
+        self.modal_lines = lines
+
+    def start_verify_refresh(self, acct: str) -> None:
+        with self.lock:
+            if self.busy:
+                return
+            self.busy = True
+            self.busy_msg = f"正在在线探测 {acct} 并提取最新验证链接…"
+
+        def worker() -> None:
+            ok, msg = run_agx_verify(acct, refresh=True)
+            self.reload_data(preserve_name=acct)
+            with self.lock:
+                self.busy = False
+                self.busy_msg = ""
+                self.toast_msg = msg
+                self.toast_ok = ok
+                self.toast_until = time.time() + 10.0
+                if self.modal == "verify" and self.modal_acct == acct:
+                    for item in self.all_accounts:
+                        if item.name == acct:
+                            self.open_verify_modal(item)
+                            break
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def open_log_modal(self, acct_obj: AccountInfo) -> None:
+        fname, lines = read_account_log_tail(acct_obj.name, max_lines=120)
+        self.modal = "log"
+        self.modal_acct = acct_obj.name
+        self.modal_title = f"最近日志：{acct_obj.name} / {fname}"
+        self.modal_lines = lines
+        self.modal_scroll = max(0, len(lines) - 10)
+
+    def toggle_account_status(self, acct_obj: AccountInfo) -> None:
+        sf = ACC_DIR / acct_obj.name / "status"
+        if acct_obj.is_bad:
+            sf.write_text("ok\n", encoding="utf-8")
+            self.set_toast(f"已将 {acct_obj.name} 状态恢复为 ok（建议按 r 刷新验证）", ok=True)
+        else:
+            ts = datetime.datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
+            sf.write_text(f"bad:手动禁用:{ts}\n", encoding="utf-8")
+            self.set_toast(f"已将 {acct_obj.name} 手动标记为 bad:手动禁用", ok=True)
+        self.reload_data(preserve_name=acct_obj.name)
+
+    def toggle_pool_pause(self) -> None:
+        pf = POOL_ROOT / "PAUSED"
+        if pf.is_file():
+            pf.unlink()
+            self.set_toast("已恢复整个账号池（移除了 PAUSED 文件）", ok=True)
+        else:
+            ts = datetime.datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
+            pf.write_text(f"{ts} TUI 手动暂停\n", encoding="utf-8")
+            self.set_toast("已暂停整个账号池（按 p 可恢复）", ok=False)
+        self.reload_data()
+
+    def init_colors(self) -> None:
+        curses.start_color()
+        try:
+            curses.use_default_colors()
+            bg = -1
+        except curses.error:
+            bg = curses.COLOR_BLACK
+        curses.init_pair(1, curses.COLOR_GREEN, bg)
+        curses.init_pair(2, curses.COLOR_YELLOW, bg)
+        curses.init_pair(3, curses.COLOR_RED, bg)
+        curses.init_pair(4, curses.COLOR_CYAN, bg)
+        curses.init_pair(5, curses.COLOR_MAGENTA, bg)
+        curses.init_pair(6, curses.COLOR_WHITE, bg)
+        curses.init_pair(7, curses.COLOR_BLACK, curses.COLOR_CYAN)
+        curses.init_pair(8, curses.COLOR_WHITE, curses.COLOR_RED)
+        curses.init_pair(9, curses.COLOR_BLACK, curses.COLOR_WHITE)
+
+    def pct_attr(self, val: float | None) -> int:
+        if val is None:
+            return curses.A_DIM
+        if val >= 50:
+            return curses.color_pair(1)
+        if val >= 15:
+            return curses.color_pair(2)
+        return curses.color_pair(3) | curses.A_BOLD
+
+    def plan_attr(self, pshort: str) -> int:
+        if pshort == "Ultra":
+            return curses.color_pair(5) | curses.A_BOLD
+        if pshort in ("Pro", "Plus", "Ent", "Team"):
+            return curses.color_pair(4) | curses.A_BOLD
+        if pshort == "Free":
+            return curses.color_pair(6) | curses.A_DIM
+        return curses.color_pair(2) | curses.A_DIM
+
+    def status_attr(self, r: AccountInfo) -> int:
+        if r.is_bad:
+            return curses.color_pair(3) | curses.A_BOLD
+        if not r.usable or r.cooldown_min_left > 0:
+            return curses.color_pair(2) | curses.A_BOLD
+        return curses.color_pair(1)
+
+    def draw(self, stdscr: Any) -> None:
+        stdscr.erase()
+        max_y, max_x = stdscr.getmaxyx()
+        if max_y < 10 or max_x < 50:
+            safe_addstr(stdscr, 0, 0, "终端窗口过小，请拉大至至少 50x10（按 q 退出）", curses.A_BOLD)
+            stdscr.refresh()
+            return
+
+        now_s = time.time()
+        now_dt = datetime.datetime.now(datetime.timezone.utc)
+        usable_cnt = sum(1 for x in self.all_accounts if x.usable)
+        stale_cnt = sum(1 for x in self.all_accounts if x.is_stale)
+        bad_cnt = sum(1 for x in self.all_accounts if x.is_bad)
+        exh_cnt = sum(1 for x in self.all_accounts if (not x.is_bad and not x.usable))
+
+        y = 0
+        title = f" AGX 账号池{f' [{self.model}]' if self.model else ''} "
+        safe_addstr(stdscr, y, 0, title, curses.color_pair(7) | curses.A_BOLD)
+        x = str_width(title) + 1
+        summary = f"可用:{usable_cnt}  待补刷:{stale_cnt}  耗尽/冷:{exh_cnt}  不可用:{bad_cnt}  | 首选:{self.auto_pick}  | 代理:{self.proxy_label}{'✓' if self.proxy_ok else '✗'}"
+        safe_addstr(stdscr, y, x, fit_text(summary, max_x - x), curses.color_pair(6))
+        y += 1
+
+        if self.paused_reason:
+            banner = f" ⚠ 整池已暂停：{self.paused_reason}（按 p 恢复） "
+            safe_addstr(stdscr, y, 0, fit_text(banner, max_x), curses.color_pair(8) | curses.A_BOLD)
+            y += 1
+
+        cx = 0
+        for idx, (fkey, label) in enumerate(FILTERS):
+            cnt = len(filter_accounts(self.all_accounts, fkey, ""))
+            pill = f" {idx + 1}:{label}({cnt}) "
+            attr = (curses.color_pair(9) | curses.A_BOLD) if idx == self.filter_idx else curses.A_DIM
+            if cx + str_width(pill) < max_x - 2:
+                safe_addstr(stdscr, y, cx, pill, attr)
+                cx += str_width(pill) + 1
+        right_meta = f"排序:{SORTS[self.sort_idx][1]}"
+        if self.search_query or self.search_mode:
+            right_meta = f"搜索:/{self.search_query}{'_' if self.search_mode else ''}  " + right_meta
+        rm_w = str_width(right_meta)
+        if cx + rm_w + 1 < max_x:
+            safe_addstr(stdscr, y, max_x - rm_w - 1, right_meta, curses.color_pair(4))
+        y += 1
+
+        footer_h = 5
+        table_hdr_y = y
+        table_top_y = y + 1
+        table_h = max(1, max_y - footer_h - table_top_y)
+
+        show_avail = max_x >= 96
+        show_claude = max_x >= 84
+        show_cache = max_x >= 68
+        w_num = 3
+        w_plan = 6
+        w_stat = 12
+        w_g = 11
+        w_c = 11 if show_claude else 0
+        w_live = 5
+        w_avail = 6 if show_avail else 0
+        w_age = 6 if show_cache else 0
+        fixed = w_num + w_plan + w_stat + w_g + w_c + w_live + w_avail + w_age + 9
+        w_name = max(14, min(24, max_x - fixed))
+
+        hdr_parts = [
+            fit_text("#", w_num, "right"),
+            fit_text("账号", w_name),
+            fit_text("套餐", w_plan),
+            fit_text("状态", w_stat),
+            fit_text("Gemini5h/周", w_g),
+        ]
+        if show_claude:
+            hdr_parts.append(fit_text("Claude5h/周", w_c))
+        hdr_parts.append(fit_text("LIVE", w_live, "right"))
+        if show_avail:
+            hdr_parts.append(fit_text("评分", w_avail, "right"))
+        if show_cache:
+            hdr_parts.append(fit_text("缓存", w_age, "right"))
+        hdr_line = " " + " ".join(hdr_parts)
+        safe_addstr(stdscr, table_hdr_y, 0, fit_text(hdr_line, max_x), curses.color_pair(9) | curses.A_BOLD)
+
+        if self.sel_idx < self.scroll_top:
+            self.scroll_top = self.sel_idx
+        elif self.sel_idx >= self.scroll_top + table_h:
+            self.scroll_top = self.sel_idx - table_h + 1
+
+        if not self.view_accounts:
+            safe_addstr(stdscr, table_top_y + 1, 2, "（当前过滤/搜索条件下没有匹配账号，按 Tab 切换视图或按 Esc 清除搜索）", curses.A_DIM)
+        else:
+            for row_i in range(table_h):
+                idx = self.scroll_top + row_i
+                if idx >= len(self.view_accounts):
+                    break
+                r = self.view_accounts[idx]
+                ry = table_top_y + row_i
+                is_sel = idx == self.sel_idx
+
+                def fmt_pair(a_val: float | None, b_val: float | None) -> str:
+                    s1 = f"{int(round(a_val))}%" if a_val is not None else "-"
+                    s2 = f"{int(round(b_val))}%" if b_val is not None else "-"
+                    return f"{s1:>4s}/{s2:<4s}"
+
+                g_txt = fmt_pair(r.g5, r.gw)
+                c_txt = fmt_pair(r.c5, r.cw)
+                age_txt = fmt_age(r.usage_mtime, now_s)
+                if r.usage_mtime and (now_s - r.usage_mtime) > 24 * 3600:
+                    age_txt += "!"
+
+                if is_sel:
+                    sel_attr = curses.color_pair(7) | curses.A_BOLD
+                    row_parts = [
+                        fit_text(str(idx + 1), w_num, "right"),
+                        fit_text(r.name, w_name),
+                        fit_text(r.plan_short, w_plan),
+                        fit_text(r.status_short, w_stat),
+                        fit_text(g_txt, w_g),
+                    ]
+                    if show_claude:
+                        row_parts.append(fit_text(c_txt, w_c))
+                    row_parts.append(fit_text(str(r.live) if r.live else "-", w_live, "right"))
+                    if show_avail:
+                        row_parts.append(fit_text(f"{r.avail:.2f}", w_avail, "right"))
+                    if show_cache:
+                        row_parts.append(fit_text(age_txt, w_age, "right"))
+                    safe_addstr(stdscr, ry, 0, fit_text(">" + " ".join(row_parts), max_x), sel_attr)
+                else:
+                    cx = 0
+                    safe_addstr(stdscr, ry, cx, " ", 0); cx += 1
+                    safe_addstr(stdscr, ry, cx, fit_text(str(idx + 1), w_num, "right"), curses.A_DIM); cx += w_num + 1
+                    name_attr = curses.A_DIM if r.is_bad else curses.color_pair(6)
+                    safe_addstr(stdscr, ry, cx, fit_text(r.name, w_name), name_attr); cx += w_name + 1
+                    safe_addstr(stdscr, ry, cx, fit_text(r.plan_short, w_plan), self.plan_attr(r.plan_short)); cx += w_plan + 1
+                    safe_addstr(stdscr, ry, cx, fit_text(r.status_short, w_stat), self.status_attr(r)); cx += w_stat + 1
+                    g_min = min([v for v in (r.g5, r.gw) if v is not None], default=None)
+                    safe_addstr(stdscr, ry, cx, fit_text(g_txt, w_g), self.pct_attr(g_min)); cx += w_g + 1
+                    if show_claude:
+                        c_min = min([v for v in (r.c5, r.cw) if v is not None], default=None)
+                        safe_addstr(stdscr, ry, cx, fit_text(c_txt, w_c), self.pct_attr(c_min)); cx += w_c + 1
+                    live_attr = curses.color_pair(2) if r.live >= 4 else (curses.color_pair(4) if r.live > 0 else curses.A_DIM)
+                    safe_addstr(stdscr, ry, cx, fit_text(str(r.live) if r.live else "-", w_live, "right"), live_attr); cx += w_live + 1
+                    if show_avail:
+                        safe_addstr(stdscr, ry, cx, fit_text(f"{r.avail:.2f}", w_avail, "right"), curses.A_DIM); cx += w_avail + 1
+                    if show_cache:
+                        age_attr = curses.color_pair(2) if ("!" in age_txt or age_txt == "未读") else curses.A_DIM
+                        safe_addstr(stdscr, ry, cx, fit_text(age_txt, w_age, "right"), age_attr)
+
+        det_y = max_y - footer_h
+        scroll_info = f" {self.sel_idx + 1}/{len(self.view_accounts)} " if self.view_accounts else " 0/0 "
+        sep = "─" * max(0, max_x - str_width(scroll_info) - 2) + scroll_info + "──"
+        safe_addstr(stdscr, det_y, 0, fit_text(sep, max_x), curses.A_DIM)
+
+        cur = self.current_account()
+        if cur:
+            lu_str = datetime.datetime.fromtimestamp(cur.last_used).strftime("%m-%d %H:%M") if cur.last_used else "从未"
+            d1 = f" 选中: {cur.email}  | 套餐:{cur.plan_raw or '未知'}  | 活跃:{cur.live}  | 上次使用:{lu_str}  | 评分:{cur.avail:.2f}"
+            safe_addstr(stdscr, det_y + 1, 0, fit_text(d1, max_x), curses.color_pair(6) | curses.A_BOLD)
+            if cur.is_bad or cur.error_hint:
+                d2 = f" 诊断: {cur.error_hint or cur.status_raw}"
+                safe_addstr(stdscr, det_y + 2, 0, fit_text(d2, max_x), curses.color_pair(3))
+            else:
+                g_rst = f"G5h重置:{fmt_reset(cur.g5_reset, now_dt)}  G周重置:{fmt_reset(cur.gw_reset, now_dt)}"
+                d2 = f" 详情: 状态={cur.status_raw}  | {g_rst}"
+                safe_addstr(stdscr, det_y + 2, 0, fit_text(d2, max_x), curses.A_DIM)
+        else:
+            safe_addstr(stdscr, det_y + 1, 0, " 未选中任何账号", curses.A_DIM)
+
+        with self.lock:
+            busy = self.busy
+            bmsg = self.busy_msg
+            tmsg = self.toast_msg if time.time() < self.toast_until else ""
+            tok = self.toast_ok
+        if busy:
+            ch = SPINNER[self.spinner_i % len(SPINNER)]
+            self.spinner_i += 1
+            safe_addstr(stdscr, det_y + 3, 0, fit_text(f" {ch} {bmsg}", max_x), curses.color_pair(4) | curses.A_BOLD)
+        elif tmsg:
+            attr = curses.color_pair(1) if tok else curses.color_pair(3)
+            safe_addstr(stdscr, det_y + 3, 0, fit_text(f" {'✓' if tok else '✗'} {tmsg}", max_x), attr | curses.A_BOLD)
+        elif self.search_mode:
+            safe_addstr(stdscr, det_y + 3, 0, fit_text(f" 搜索过滤: {self.search_query}_ （Enter确认 / Esc取消）", max_x), curses.color_pair(4))
+        else:
+            safe_addstr(stdscr, det_y + 3, 0, fit_text(" 提示: 按 r 刷新当前号，R 批量补刷待补刷账号，v 查看/提取验证链接", max_x), curses.A_DIM)
+
+        help_bar = " ↑↓/jk移动  Enter启动  /搜索  Tab过滤  s排序  r刷当前  R补刷缺失  v验证  l日志  x切状态  p暂停池  q退出"
+        safe_addstr(stdscr, max_y - 1, 0, fit_text(help_bar, max_x - 1), curses.color_pair(9))
+
+        if self.modal:
+            self.draw_modal(stdscr, max_y, max_x)
+
+        stdscr.refresh()
+
+    def draw_modal(self, stdscr: Any, max_y: int, max_x: int) -> None:
+        mh = min(max_y - 4, max(12, int(max_y * 0.78)))
+        mw = min(max_x - 4, max(56, int(max_x * 0.88)))
+        my = (max_y - mh) // 2
+        mx = (max_x - mw) // 2
+        win = curses.newwin(mh, mw, my, mx)
+        win.erase()
+        win.box()
+        safe_addstr(win, 0, 2, f" {fit_text(self.modal_title, mw - 6)} ", curses.color_pair(7) | curses.A_BOLD)
+
+        inner_w = mw - 4
+        inner_h = mh - 3
+        wrapped: list[str] = []
+        for ln in self.modal_lines:
+            wrapped.extend(wrap_text(ln, inner_w))
+
+        max_scroll = max(0, len(wrapped) - inner_h)
+        self.modal_scroll = max(0, min(self.modal_scroll, max_scroll))
+        for i in range(inner_h):
+            li = self.modal_scroll + i
+            if li >= len(wrapped):
+                break
+            text = wrapped[li]
+            attr = curses.color_pair(4) if "https://" in text else (curses.color_pair(3) if ("403" in text or "invalid_grant" in text or "E1" in text[:3]) else 0)
+            safe_addstr(win, 1 + i, 2, text, attr)
+
+        if self.modal == "verify":
+            foot = " f:在线刷新验证链接  ↑↓:滚动  q/Esc:关闭 "
+        elif self.modal in ("confirm_toggle", "confirm_pause"):
+            foot = " y:确认执行  n/Esc:取消 "
+        else:
+            foot = f" ↑↓/PgUp/PgDn:滚动 ({self.modal_scroll + 1}/{max(1, len(wrapped))})  q/Esc:关闭 "
+        safe_addstr(win, mh - 1, 2, fit_text(foot, mw - 4), curses.color_pair(9))
+        win.refresh()
+
+    def handle_modal_key(self, ch: int) -> None:
+        if self.modal in ("confirm_toggle", "confirm_pause"):
+            if ch in (ord("y"), ord("Y")):
+                action = self.modal
+                self.modal = None
+                if action == "confirm_toggle":
+                    cur = self.current_account()
+                    if cur:
+                        self.toggle_account_status(cur)
+                elif action == "confirm_pause":
+                    self.toggle_pool_pause()
+            elif ch in (ord("n"), ord("N"), 27, ord("q"), ord("Q")):
+                self.modal = None
+            return
+
+        if ch in (27, ord("q"), ord("Q")):
+            self.modal = None
+        elif ch in (curses.KEY_UP, ord("k")):
+            self.modal_scroll = max(0, self.modal_scroll - 1)
+        elif ch in (curses.KEY_DOWN, ord("j")):
+            self.modal_scroll += 1
+        elif ch == curses.KEY_PPAGE:
+            self.modal_scroll = max(0, self.modal_scroll - 10)
+        elif ch == curses.KEY_NPAGE:
+            self.modal_scroll += 10
+        elif self.modal == "verify" and ch in (ord("f"), ord("F")):
+            if self.modal_acct:
+                self.start_verify_refresh(self.modal_acct)
+
+    def run_curses(self, stdscr: Any) -> int:
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        self.init_colors()
+        stdscr.timeout(120)
+        stdscr.keypad(True)
+
+        while True:
+            self.draw(stdscr)
+            ch = stdscr.getch()
+            if ch == -1 or ch == curses.KEY_RESIZE:
+                continue
+
+            if self.modal:
+                self.handle_modal_key(ch)
+                continue
+
+            if self.search_mode:
+                if ch in (10, 13, curses.KEY_ENTER):
+                    self.search_mode = False
+                elif ch == 27:
+                    self.search_mode = False
+                    self.search_query = ""
+                    self.rebuild_view()
+                elif ch in (curses.KEY_BACKSPACE, 127, 8):
+                    self.search_query = self.search_query[:-1]
+                    self.rebuild_view()
+                elif 32 <= ch <= 126:
+                    self.search_query += chr(ch)
+                    self.rebuild_view()
+                continue
+
+            if ch in (ord("q"), ord("Q"), 27):
+                if self.search_query:
+                    self.search_query = ""
+                    self.rebuild_view()
+                    continue
+                return 130
+            elif ch in (curses.KEY_UP, ord("k")):
+                if self.view_accounts:
+                    self.sel_idx = (self.sel_idx - 1) % len(self.view_accounts)
+            elif ch in (curses.KEY_DOWN, ord("j")):
+                if self.view_accounts:
+                    self.sel_idx = (self.sel_idx + 1) % len(self.view_accounts)
+            elif ch == curses.KEY_PPAGE:
+                self.sel_idx = max(0, self.sel_idx - 10)
+            elif ch == curses.KEY_NPAGE:
+                if self.view_accounts:
+                    self.sel_idx = min(len(self.view_accounts) - 1, self.sel_idx + 10)
+            elif ch in (ord("g"), curses.KEY_HOME):
+                self.sel_idx = 0
+            elif ch in (ord("G"), curses.KEY_END):
+                if self.view_accounts:
+                    self.sel_idx = len(self.view_accounts) - 1
+            elif ch in (10, 13, curses.KEY_ENTER):
+                cur = self.current_account()
+                if cur:
+                    self.selected_name = cur.name
+                    return 0
+            elif ch == ord("/"):
+                self.search_mode = True
+            elif ch == 9:
+                self.filter_idx = (self.filter_idx + 1) % len(FILTERS)
+                self.rebuild_view()
+            elif ord("1") <= ch <= ord("5"):
+                self.filter_idx = ch - ord("1")
+                self.rebuild_view()
+            elif ch in (ord("s"), ord("S")):
+                self.sort_idx = (self.sort_idx + 1) % len(SORTS)
+                self.rebuild_view()
+            elif ch == ord("r"):
+                cur = self.current_account()
+                if cur:
+                    self.start_single_refresh(cur.name)
+            elif ch == ord("R"):
+                self.start_batch_refresh()
+            elif ch in (ord("c"), ord("C")):
+                with self.lock:
+                    if self.busy:
+                        self.cancel_batch = True
+                        self.busy_msg = "正在取消批量补刷…"
+            elif ch in (ord("v"), ord("V")):
+                cur = self.current_account()
+                if cur:
+                    self.open_verify_modal(cur)
+            elif ch in (ord("l"), ord("L")):
+                cur = self.current_account()
+                if cur:
+                    self.open_log_modal(cur)
+            elif ch in (ord("x"), ord("X")):
+                cur = self.current_account()
+                if cur:
+                    self.modal = "confirm_toggle"
+                    self.modal_acct = cur.name
+                    self.modal_title = "确认切换账号状态"
+                    action = "恢复为 ok" if cur.is_bad else "手动标记为 bad:手动禁用"
+                    self.modal_lines = [
+                        f"账号：{cur.name} ({cur.email})",
+                        f"当前状态：{cur.status_raw}",
+                        f"即将执行：{action}",
+                        "",
+                        "按 y 确认，按 n / Esc 取消。",
+                    ]
+                    self.modal_scroll = 0
+            elif ch in (ord("p"), ord("P")):
+                if self.paused_reason:
+                    self.toggle_pool_pause()
+                else:
+                    self.modal = "confirm_pause"
+                    self.modal_title = "确认暂停整个账号池"
+                    self.modal_lines = [
+                        "暂停后会写入 $AGYX_ROOT/PAUSED，所有 agx 自动/手动启动都会被拦截。",
+                        "",
+                        "确定暂停吗？按 y 确认，按 n / Esc 取消。",
+                    ]
+                    self.modal_scroll = 0
+
+
+def print_snapshot(model: str = "") -> int:
+    items, auto_pick, paused = load_accounts(model)
+    ranked = sort_accounts(items, "avail")
+    proxy_ok, proxy_label = check_proxy_alive()
+    now_s = time.time()
+    usable_cnt = sum(1 for x in items if x.usable)
+    stale_cnt = sum(1 for x in items if x.is_stale)
+    bad_cnt = sum(1 for x in items if x.is_bad)
+    print(f"AGX 账号池概览 | 总计:{len(items)} 可用:{usable_cnt} 待补刷:{stale_cnt} 不可用:{bad_cnt} | 首选:{auto_pick} | 代理:{proxy_label}{'✓' if proxy_ok else '✗'}")
+    if paused:
+        print(f"⚠ PAUSED: {paused}")
+    print(f"{'#':>2} {fit_text('账号', 20)} {fit_text('套餐', 6)} {fit_text('状态', 13)} {fit_text('Gemini5h/周', 11)} {fit_text('Claude5h/周', 11)} {'LIVE':>4} {'评分':>6} {'缓存':>5}")
+    for i, r in enumerate(ranked, 1):
+        def _fp(a_val: float | None, b_val: float | None) -> str:
+            s1 = f"{int(round(a_val))}%" if a_val is not None else "-"
+            s2 = f"{int(round(b_val))}%" if b_val is not None else "-"
+            return f"{s1:>4s}/{s2:<4s}"
+        print(f"{i:2d} {fit_text(r.name, 20)} {fit_text(r.plan_short, 6)} {fit_text(r.status_short, 13)} {fit_text(_fp(r.g5, r.gw), 11)} {fit_text(_fp(r.c5, r.cw), 11)} {r.live:4d} {r.avail:6.2f} {fit_text(fmt_age(r.usage_mtime, now_s), 5, 'right')}")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="AGX 交互式账号池 TUI")
+    ap.add_argument("--pick", action="store_true", help="选号模式：确认后向 stdout 输出选中账号名")
+    ap.add_argument("--model", default="", help="目标模型名（用于额度组判断）")
+    ap.add_argument("--snapshot", action="store_true", help="非交互打印快照表格（用于检查/自测）")
+    args = ap.parse_args()
+
+    if args.snapshot:
+        return print_snapshot(args.model)
+
+    tui = AgxTui(model=args.model, pick_mode=args.pick)
+    orig_stdout_fd = os.dup(1)
+    orig_stdin_fd = os.dup(0)
+    tty_fd = -1
+    rc = 130
+    try:
+        tty_fd = os.open("/dev/tty", os.O_RDWR)
+        os.dup2(tty_fd, 0)
+        os.dup2(tty_fd, 1)
+        os.environ.setdefault("ESCDELAY", "25")
+        rc = curses.wrapper(tui.run_curses)
+    except (OSError, curses.error):
+        rc = 125
+    finally:
+        os.dup2(orig_stdin_fd, 0)
+        os.dup2(orig_stdout_fd, 1)
+        os.close(orig_stdin_fd)
+        os.close(orig_stdout_fd)
+        if tty_fd >= 0:
+            os.close(tty_fd)
+
+    if rc == 0 and tui.selected_name:
+        sys.stdout.write(tui.selected_name + "\n")
+        sys.stdout.flush()
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

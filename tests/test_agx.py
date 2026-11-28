@@ -19,6 +19,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 AGX_BIN = REPO_ROOT / "bin" / "agx"
+AGX_TUI_BIN = REPO_ROOT / "bin" / "agx-tui"
 AGX_WEB_BIN = REPO_ROOT / "bin" / "agx-web"
 KABOO_SYNC_BIN = REPO_ROOT / "bin" / "agx-kaboo-sync"
 APPEAL_WATCH_BIN = REPO_ROOT / "bin" / "agx-appeal-watch"
@@ -373,6 +374,123 @@ echo "FAKE_AGY_ARGS: $*"
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertNotIn("http_proxy=", r2.stdout)
 
+    def test_invalid_grant_validation_required_and_verify(self) -> None:
+        future = "2099-01-01T00:00:00Z"
+        acc_ig = make_account(self.pool, "acct_ig", plan="Google AI Pro")
+        r_ig = self.run_agx(
+            ["-a", "acct_ig", "-p", "hi"],
+            {"FAKE_LOG_LINE": 'W1129 01:00:00 browser.go:258] token refresh failed: oauth2: "invalid_grant" "Bad Request"'},
+        )
+        self.assertNotEqual(r_ig.returncode, 0)
+        self.assertTrue((acc_ig / "status").read_text(encoding="utf-8").startswith("bad:token失效:"))
+        self.assertFalse((self.pool / "PAUSED").exists())
+
+        acc_vr = make_account(self.pool, "acct_vr", plan="Google AI Ultra")
+        r_vr = self.run_agx(
+            ["-a", "acct_vr", "-p", "hi"],
+            {
+                "FAKE_LOG_LINE": (
+                    '{"reason": "VALIDATION_REQUIRED", "validation_url": '
+                    '"https://accounts.google.com/v3/signin/continue?plt=TESTTOKEN123&authuser"}'
+                )
+            },
+        )
+        self.assertNotEqual(r_vr.returncode, 0)
+        self.assertTrue((acc_vr / "status").read_text(encoding="utf-8").startswith("bad:需账号验证:"))
+        self.assertFalse((self.pool / "PAUSED").exists())
+
+        # agx verify extracts the cached validation_url without hitting network
+        r_ver = self.run_agx(["verify", "acct_vr"])
+        self.assertEqual(r_ver.returncode, 0, r_ver.stderr)
+        self.assertIn("https://accounts.google.com/v3/signin/continue?plt=TESTTOKEN123&authuser", r_ver.stdout)
+
+        # Once verified and /usage returns TSV rows, agx usage auto-recovers status to ok
+        usage_fake = self.tmp / "fake_agy_usage"
+        write_executable(
+            usage_fake,
+            f"""#!/usr/bin/env bash
+printf 'Gemini Models\\tWeekly Limit Remaining\\t100%%\\t{future}\\n'
+printf 'Gemini Models\\tFive Hour Limit Remaining\\t100%%\\t{future}\\n'
+""",
+        )
+        r_u = self.run_agx(["usage", "acct_vr"], {"AGYX_AGY": str(usage_fake)})
+        self.assertEqual(r_u.returncode, 0, r_u.stderr)
+        self.assertEqual((acc_vr / "status").read_text(encoding="utf-8").strip(), "ok")
+
+    def test_agx_tui_snapshot_and_pty_pick(self) -> None:
+        import fcntl
+        import pty
+        import select
+        import struct
+        import termios
+
+        future = "2099-01-01T00:00:00Z"
+        make_account(
+            self.pool,
+            "alpha_ultra",
+            plan="Google AI Ultra",
+            usage_rows=[
+                ("Gemini Models", "Five Hour", "90%", future),
+                ("Gemini Models", "Weekly", "80%", future),
+            ],
+        )
+        make_account(
+            self.pool,
+            "beta_bad",
+            status="bad:需账号验证:2026-11-29T00:00:00+0800",
+        )
+        env = self.base_env({"TERM": "xterm-256color"})
+        r_snap = subprocess.run(
+            ["python3", str(AGX_TUI_BIN), "--snapshot"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(r_snap.returncode, 0, r_snap.stderr)
+        self.assertIn("alpha_ultra", r_snap.stdout)
+        self.assertIn("beta_bad", r_snap.stdout)
+        self.assertIn("bad:需验证", r_snap.stdout)
+
+        # PTY pick test: switch to all (5), search beta_bad, confirm Enter -> clean stdout
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 72, 0, 0))
+        r_pipe, w_pipe = os.pipe()
+        p = subprocess.Popen(
+            ["python3", str(AGX_TUI_BIN), "--pick"],
+            stdin=slave,
+            stdout=w_pipe,
+            stderr=slave,
+            env=env,
+            close_fds=True,
+            start_new_session=True,
+            preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0),
+        )
+        os.close(slave)
+        os.close(w_pipe)
+
+        def drain(dur: float = 0.25) -> None:
+            end = time.time() + dur
+            while time.time() < end:
+                rd, _, _ = select.select([master], [], [], 0.05)
+                if rd:
+                    try:
+                        if not os.read(master, 8192):
+                            break
+                    except OSError:
+                        break
+
+        drain(0.4)
+        for k in (b"5", b"/", b"beta_bad", b"\n", b"\n"):
+            os.write(master, k)
+            drain(0.18)
+        p.wait(timeout=10)
+        os.close(master)
+        picked = os.read(r_pipe, 4096).decode("utf-8", errors="ignore")
+        os.close(r_pipe)
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(picked.strip(), "beta_bad")
+
 
 class AgxCompanionToolsTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -563,6 +681,7 @@ class AgxCompanionToolsTests(unittest.TestCase):
         for rel in (
             ".local/bin/agx",
             ".local/bin/agyx",
+            ".local/bin/agx-tui",
             ".local/bin/agx-web",
             ".local/bin/agx-appeal-watch",
             ".local/bin/agx-kaboo-sync",
@@ -575,7 +694,7 @@ class AgxCompanionToolsTests(unittest.TestCase):
 
         r_un = subprocess.run(["bash", str(INSTALL_SH), "--uninstall"], env=env, capture_output=True, text=True, timeout=15)
         self.assertEqual(r_un.returncode, 0, r_un.stderr)
-        for rel in (".local/bin/agx", ".local/bin/agyx", ".gemini/config/statusline.sh"):
+        for rel in (".local/bin/agx", ".local/bin/agyx", ".local/bin/agx-tui", ".gemini/config/statusline.sh"):
             p = fake_home / rel
             self.assertFalse(p.exists() or p.is_symlink(), f"not removed: {rel}")
         # Uninstall keeps user config.env intact

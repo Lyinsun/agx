@@ -61,7 +61,7 @@ unlink_if_repo() {
 }
 
 if [ "$UNINSTALL" -eq 1 ]; then
-	for f in "$BIN_DIR/agx" "$BIN_DIR/agyx" "$BIN_DIR/agx-web" "$BIN_DIR/agx-appeal-watch" "$BIN_DIR/agx-kaboo-sync" \
+	for f in "$BIN_DIR/agx" "$BIN_DIR/agyx" "$BIN_DIR/agx-tui" "$BIN_DIR/agx-web" "$BIN_DIR/agx-appeal-watch" "$BIN_DIR/agx-kaboo-sync" \
 		"$GEMINI_CFG_DIR/statusline.sh" "$GEMINI_CFG_DIR/title.sh"; do
 		unlink_if_repo "$f"
 	done
@@ -73,6 +73,7 @@ chmod 755 "$REPO_DIR/bin/"* "$REPO_DIR/config/"* "$REPO_DIR/install.sh"
 echo "1. 安装核心 CLI 到 $BIN_DIR"
 link_file "$REPO_DIR/bin/agx" "$BIN_DIR/agx"
 link_file "$REPO_DIR/bin/agx" "$BIN_DIR/agyx"
+link_file "$REPO_DIR/bin/agx-tui" "$BIN_DIR/agx-tui"
 link_file "$REPO_DIR/bin/agx-web" "$BIN_DIR/agx-web"
 link_file "$REPO_DIR/bin/agx-appeal-watch" "$BIN_DIR/agx-appeal-watch"
 

@@ -15,7 +15,8 @@
 # 命令名：agyx，短名 agx（~/.local/bin/agx 软链到同一个脚本，用法完全相同）。
 # 用法：
 #   agyx [-a 名字|auto] [--safe] [agy 参数…]   启动 agy；默认带 --dangerously-skip-permissions（同 ccd 的 bypass），--safe 不带
-#   agyx -a [agy 参数…]                        -a 后面不写名字：弹出账号菜单，上下键选（可用优先排序，显示套餐；同 agyx select）
+#   agyx -a [agy 参数…]                        -a 后面不写名字：打开交互式 TUI 选号与管理（同 agyx ui / agyx select；AGYX_LEGACY_TUI=1 切回旧菜单）
+#   agyx verify <名字> [--refresh]             提取（或刷新）VALIDATION_REQUIRED 账号的 Google 验证链接；若已通过则自动恢复 ok
 #   agyx -a 名字 acp [参数…]                   ACP 模式，自动加 --gemini-dir / --app-data-dir
 #   agyx login                                  在临时目录里登录一个新号（不动默认 ~/.gemini 的登录），按邮箱前缀存进池
 #   agyx adopt                                  把 login 中断后留下的临时目录里已登录的号存进池
@@ -90,8 +91,8 @@ if [ -z "$AGY" ]; then
 fi
 PER_ACCOUNT="${AGYX_PER_ACCOUNT:-0}"  # 0 = 不限
 COOLDOWN_MIN="${AGYX_COOLDOWN_MIN:-15}"  # 触发 429 后的短冷却分钟数，防 /usage 滞后复选；0 = 关闭
-# 账号自身不符合资格（地区、年龄）：只把该号标 bad，不暂停整池
-ACCT_BAD_RE='Account ineligible: [^.]*|Eligibility check failed'
+# 账号自身不符合资格（地区、年龄、需验证、Token 失效）：只把该号标 bad，不暂停整池
+ACCT_BAD_RE='Account ineligible: [^.]*|Eligibility check failed|VALIDATION_REQUIRED|Verify your account to continue|invalid_grant'
 # 许可 403、TOS 违规：标 bad 并暂停整池
 POOL_BAD_RE='valid license of this product|TOS_VIOLATION|violation of Terms of Service'
 EXHAUST_RE='RESOURCE_EXHAUSTED|\(code 429\)|Individual quota|quota (has been )?(reached|exceeded|exhausted)|exceeded your (current )?quota|(reached|exceeded) your (usage )?limit|weekly quota|spend cap|prepaid balance'
@@ -845,7 +846,15 @@ scan_logs() {
 	return 0
 }
 
-reason_of() { case "$1" in *location*) echo 地区不支持 ;; *18\ years*|*age*) echo 年龄未验证 ;; *) echo 资格检查失败 ;; esac; }
+reason_of() {
+	case "$1" in
+		*invalid_grant*) echo token失效 ;;
+		*VALIDATION_REQUIRED*|*Verify\ your\ account*) echo 需账号验证 ;;
+		*location*) echo 地区不支持 ;;
+		*18\ years*|*age*) echo 年龄未验证 ;;
+		*) echo 资格检查失败 ;;
+	esac
+}
 
 # 通过临时 statusLine 回调无消耗读取 plan_tier（约 4~6 秒、零 token、不碰凭据文件）
 PROBE_PLAN_ERR=""
@@ -1055,6 +1064,13 @@ cmd_usage() {
 		scan_logs "$a" "$before_list" ""; rm -f "$before_list"
 		if printf '%s\n' "$out" | grep -q $'\t'; then
 			printf '%s\n' "$out" | grep $'\t' > "$ACC/$a/usage.tsv"
+			local cur_st; cur_st=$(status_of "$a")
+			case "$cur_st" in
+				bad:需账号验证*|bad:资格检查失败*|bad:token失效*)
+					echo ok > "$ACC/$a/status"
+					say "$a 刷新额度成功，状态已从 $cur_st 自动恢复为 ok"
+					;;
+			esac
 			local eg; eg=$(exhausted_group_of_status "$(status_of "$a")" 2>/dev/null || true)
 			if [ "$eg" = all ]; then
 				if quota_left "$a" "Gemini Models" && quota_left "$a" "Claude and GPT models" && quota_left "$a" "Argon"; then
@@ -1069,6 +1085,7 @@ cmd_usage() {
 			echo "== $a ($(cat "$ACC/$a/email" 2>/dev/null)${pl:+, $pl})"; cat "$ACC/$a/usage.tsv"
 		else
 			echo "== $a：读额度失败"; printf '%s\n' "$out" | head -3
+			[ "$which" != all ] && return 1
 		fi
 	done
 }
@@ -1099,6 +1116,30 @@ acct_row() {
 
 menu_pick() {
 	local model="${1:-}" key seq i sel=0 total lines=0 note="" show_bad=0 bad_hidden=0
+	if [ "${AGYX_LEGACY_TUI:-0}" != "1" ] && [ -t 0 ] && [ -t 2 ] && [ "${TERM:-dumb}" != dumb ]; then
+		local self_dir tui_bin=""
+		self_dir=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")")" 2>/dev/null && pwd || true)
+		if [ -n "$self_dir" ] && [ -f "$self_dir/agx-tui" ]; then
+			tui_bin="$self_dir/agx-tui"
+		elif command -v agx-tui >/dev/null 2>&1; then
+			tui_bin=$(command -v agx-tui)
+		fi
+		if [ -n "$tui_bin" ]; then
+			local picked rc
+			local -a tui_args=(--pick)
+			[ -n "$model" ] && tui_args+=(--model "$model")
+			picked=$(AGYX_BIN="${BASH_SOURCE[0]}" python3 "$tui_bin" "${tui_args[@]}")
+			rc=$?
+			if [ "$rc" -eq 0 ] && [ -n "$picked" ]; then
+				echo "$picked"
+				return 0
+			elif [ "$rc" -eq 130 ]; then
+				return 130
+			elif [ "$rc" -ne 125 ]; then
+				return "$rc"
+			fi
+		fi
+	fi
 	local -a all_names names
 	rebuild_menu_list() {
 		local a st
@@ -1440,6 +1481,84 @@ PY
 	cmd_run -a "$dst" --conversation "$cid" "${pass_args[@]}"
 }
 
+# ---------- 验证链接提取与验证后复查（verify） ----------
+extract_validation_url() {
+	local a="$1"
+	python3 -I - "$ACC/$a/home/.gemini/antigravity-cli/log" <<'PY'
+import re, sys
+from pathlib import Path
+log_dir = Path(sys.argv[1])
+if not log_dir.is_dir():
+    sys.exit(1)
+files = sorted(log_dir.glob("cli-*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+for f in files[:5]:
+    try:
+        txt = f.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        continue
+    ms = re.findall(r'"validation_url"\s*:\s*"([^"]+)"', txt)
+    if ms:
+        print(f"{int(f.stat().st_mtime)}\t{f.name}\t{ms[-1]}")
+        sys.exit(0)
+sys.exit(1)
+PY
+}
+
+cmd_verify() {
+	local a="" refresh=0
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--refresh|-r) refresh=1; shift ;;
+			-*) die "未知参数：$1（用法：agyx verify <账号> [--refresh]）" ;;
+			*) [ -z "$a" ] && a="$1"; shift ;;
+		esac
+	done
+	[ -n "$a" ] || die "用法：agyx verify <账号> [--refresh]"
+	[ -f "$(token_of "$ACC/$a/home")" ] || die "没有账号 $a（agyx ls 查看）"
+	local email; email=$(cat "$ACC/$a/email" 2>/dev/null || echo "$a@example.com")
+	local found="" mtime=0 logname="" url="" now_s
+	now_s=$(date +%s)
+	if [ "$refresh" -eq 0 ] && found=$(extract_validation_url "$a"); then
+		IFS=$'\t' read -r mtime logname url <<< "$found"
+		[ $((now_s - mtime)) -gt 900 ] && refresh=1
+	else
+		refresh=1
+	fi
+	if [ "$refresh" -eq 1 ]; then
+		say "在线探测 $a（隔离模式，不触发整池暂停）…"
+		local before_list; before_list=$(mktemp); sync_home "$(acct_home "$a")"
+		snapshot_log_files "$a" "$before_list"
+		local out; out=$( (cd /tmp && run_in "$(acct_home "$a")" "$AGY" -p "/usage") </dev/null 2>&1)
+		rm -f "$before_list"
+		if printf '%s\n' "$out" | grep -q $'\t'; then
+			printf '%s\n' "$out" | grep $'\t' > "$ACC/$a/usage.tsv"
+			echo ok > "$ACC/$a/status"
+			[ -s "$ACC/$a/plan" ] || probe_plan "$a" >/dev/null 2>&1 || true
+			say "🎉 $a（$email）已通过验证，状态已恢复为 ok！"
+			cat "$ACC/$a/usage.tsv"
+			return 0
+		fi
+		if found=$(extract_validation_url "$a"); then
+			IFS=$'\t' read -r mtime logname url <<< "$found"
+		fi
+	fi
+	if [ -n "$url" ]; then
+		echo "bad:需账号验证:$(now)" > "$ACC/$a/status"
+		echo "账号：$a ($email)"
+		echo "状态：需 Google 身份验证（VALIDATION_REQUIRED，来源 $logname）"
+		echo "验证链接："
+		echo "$url"
+		echo ""
+		echo "操作步骤："
+		echo "  1) 在浏览器登录 $email"
+		echo "  2) 打开上面的验证链接完成校验（跳转到 auth_success_gemini 即通过）"
+		echo "  3) 回来执行：agx usage $a（或在 agx -a 里按 r），成功后自动恢复 ok"
+		return 0
+	fi
+	say "$a 日志中未找到 validation_url（当前状态：$(status_of "$a")），可用 agx usage $a 查看详细报错"
+	return 1
+}
+
 case "${1:-}" in
 	login) shift; cmd_login "$@" ;;
 	save) shift; cmd_save "$@" ;;
@@ -1449,8 +1568,9 @@ case "${1:-}" in
 	plan|plans|tier) shift; check_paused; cmd_plan "$@" ;;
 	models-sync|models) shift; check_paused; cmd_models_sync "$@" ;;
 	pick) shift; cmd_pick "$@" ;;
+	verify) shift; cmd_verify "$@" ;;
 	handoff|migrate) shift; cmd_handoff "$@" ;;
-	select|menu) shift; cmd_run -a "?" "$@" ;;
+	select|menu|ui|tui) shift; cmd_run -a "?" "$@" ;;
 	pause) shift; pause_pool "${*:-手动暂停}" ;;
 	resume) rm -f "$ROOT/PAUSED"; say "已恢复。标成 bad 的号不会自动恢复，确认后 echo ok > $ACC/<名字>/status" ;;
 	env) shift; [ -n "${1:-}" ] || die "用法：agyx env <名字>"; acct_env "$1" ;;

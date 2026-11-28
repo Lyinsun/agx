@@ -121,7 +121,7 @@ def parse_log_reason(log_dir: str) -> str:
     return ""
 
 
-def probe_account(acct: str) -> tuple[bool, str, str]:
+def probe_account(acct: str) -> tuple[bool, str, str, str]:
     env = isolated_env(acct)
     log_dir = str(ACC_ROOT / acct / "home/.gemini/antigravity-cli/log")
     try:
@@ -136,12 +136,13 @@ def probe_account(acct: str) -> tuple[bool, str, str]:
             timeout=55,
         )
     except subprocess.TimeoutExpired:
-        return False, "超时(55s)", ""
+        return False, "超时(55s)", "", ""
 
     combined = (r.stdout or "") + "\n" + (r.stderr or "")
     reason = parse_log_reason(log_dir)
     if r.returncode == 0 and "OK" in (r.stdout or "") and not reason:
         usage_str = ""
+        usage_tsv = ""
         try:
             ru = subprocess.run(
                 [AGY_BIN, "-p", "/usage"],
@@ -154,19 +155,22 @@ def probe_account(acct: str) -> tuple[bool, str, str]:
                 timeout=35,
             )
             txt = (ru.stdout or "") + "\n" + (ru.stderr or "")
+            tsv_lines = [ln for ln in txt.splitlines() if "\t" in ln]
+            if tsv_lines:
+                usage_tsv = "\n".join(tsv_lines) + "\n"
             gm = re.findall(r"(\d+)%", txt)
             if gm:
                 usage_str = "额度=" + "/".join(f"{x}%" for x in gm[:4])
         except Exception:
             pass
-        return True, "OK", usage_str
+        return True, "OK", usage_str, usage_tsv
 
     if not reason:
         if "TOS_VIOLATION" in combined or "violation of Terms of Service" in combined:
             reason = "TOS_VIOLATION"
         else:
             reason = f"调用失败(rc={r.returncode})"
-    return False, reason, ""
+    return False, reason, "", ""
 
 
 def load_targets(watchlist_path: Path | None, auto_bad: bool) -> list[str]:
@@ -230,14 +234,34 @@ def main() -> int:
         adopted.append(acct)
 
     recovered, changed, still_bad = [], [], []
+    agx_bin = Path(__file__).resolve().parent / "agx"
     for acct in adopted:
-        ok, reason, usage = probe_account(acct)
+        ok, reason, usage, usage_tsv = probe_account(acct)
         old_reason = prev.get(acct, {}).get("reason", "")
         print(f"[{now_str()}] PROBE {acct}: ok={ok} reason={reason} {usage}", flush=True)
         if ok:
             recovered.append((acct, usage))
             if not args.dry_run:
                 (ACC_ROOT / acct / "status").write_text("ok\n", encoding="utf-8")
+                if usage_tsv:
+                    uf = ACC_ROOT / acct / "usage.tsv"
+                    uf.write_text(usage_tsv, encoding="utf-8")
+                    try:
+                        os.chmod(uf, 0o600)
+                    except OSError:
+                        pass
+                if agx_bin.is_file():
+                    try:
+                        subprocess.run(
+                            [str(agx_bin), "plan", acct],
+                            cwd="/tmp",
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=35,
+                        )
+                    except Exception:
+                        pass
         else:
             still_bad.append((acct, reason))
             if old_reason and old_reason != reason:
