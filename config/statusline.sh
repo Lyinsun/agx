@@ -199,7 +199,7 @@ tps_file=""
 if [ -n "$transcript" ] && [ -f "$transcript" ]; then
   tps_file="$transcript"
 elif [ -n "$transcript" ] && [[ "$transcript" == *"/.gemini/antigravity/brain/"* ]]; then
-  _alt="${transcript/\/.gemini\/antigravity\/brain\//\/.gemini\/antigravity-cli\/brain\/}"
+  _old_p="/.gemini/antigravity/brain/"; _new_p="/.gemini/antigravity-cli/brain/"; _alt="${transcript/"$_old_p"/$_new_p}"
   [ -f "$_alt" ] && tps_file="$_alt"
 fi
 if [ -z "$tps_file" ] && [ -n "$session" ]; then

@@ -533,6 +533,57 @@ printf 'Gemini Models\\tFive Hour Limit Remaining\\t100%%\\t{future}\\n'
         self.assertNotIn(str(other_dir.resolve()), cfg2.get("trustedWorkspaces", []))
 
 
+    def test_botmux_compat_version_quiet_share_state_and_resume(self) -> None:
+        future = "2099-01-01T00:00:00Z"
+        make_account(
+            self.pool,
+            "acct_a",
+            plan="Google AI Ultra",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+        )
+        make_account(
+            self.pool,
+            "acct_b",
+            plan="Google AI Ultra",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+        )
+
+        # 1. --version fast-path: zero stderr, does not touch last_used
+        r_ver = self.run_agx(["--version"])
+        self.assertEqual(r_ver.returncode, 0, r_ver.stderr)
+        self.assertEqual(r_ver.stderr.strip(), "")
+        self.assertFalse((self.pool / "accounts" / "acct_a" / "last_used").exists())
+        self.assertFalse((self.pool / "accounts" / "acct_b" / "last_used").exists())
+
+        # 2. AGYX_QUIET=1 + dedup --dangerously-skip-permissions + shared state dir symlinks
+        r_run = self.run_agx(
+            ["-a", "acct_a", "--dangerously-skip-permissions", "-p", "hi"],
+            extra_env={"AGYX_QUIET": "1", "AGYX_SHARE_STATE": "1"},
+        )
+        self.assertEqual(r_run.returncode, 0, r_run.stderr)
+        self.assertNotIn("使用账号", r_run.stderr)
+        # Ensure --dangerously-skip-permissions not duplicated
+        self.assertEqual(r_run.stdout.count("--dangerously-skip-permissions"), 1, r_run.stdout)
+
+        acct_cli = self.pool / "accounts" / "acct_a" / "home" / ".gemini" / "antigravity-cli"
+        real_cli = self.real_home / ".gemini" / "antigravity-cli"
+        for sub in ("conversations", "presence", "brain", "annotations"):
+            self.assertTrue((acct_cli / sub).is_symlink(), f"{sub} should be symlink")
+            self.assertEqual(Path(os.readlink(acct_cli / sub)), real_cli / sub)
+        self.assertFalse((acct_cli / "antigravity-oauth-token").is_symlink())
+
+        # 3. Isolated mode --conversation auto-routes to owner account
+        cid = "conv-route-001"
+        conv_dir = self.pool / "accounts" / "acct_b" / "home" / ".gemini" / "antigravity-cli" / "conversations"
+        conv_dir.mkdir(parents=True, exist_ok=True)
+        (conv_dir / f"{cid}.db").write_bytes(b"sqlite-dummy")
+        # Make acct_a look fresher so naive LRU would pick acct_a, but --conversation must route to acct_b
+        (self.pool / "accounts" / "acct_b" / "last_used").write_text("9999999999\n", encoding="utf-8")
+        r_res = self.run_agx(["--conversation", cid, "-p", "continue"])
+        self.assertEqual(r_res.returncode, 0, r_res.stderr)
+        self.assertIn("使用账号 acct_b", r_res.stderr)
+
+
 class AgxCompanionToolsTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="agx_tools_test_"))

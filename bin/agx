@@ -90,6 +90,14 @@ if [ -z "$AGY" ]; then
 		AGY="$(command -v agy 2>/dev/null || echo "$REAL_HOME/.local/bin/agy")"
 	fi
 fi
+agy_for_account() {
+	local a="$1" resolver="${AGYX_AGY_RESOLVER:-}" resolved=""
+	if [ -z "${AGYX_AGY:-}" ] && [ -n "$resolver" ] && [ -x "$resolver" ]; then
+		resolved=$("$resolver" "$a" "$AGY") || return 1
+		[ -n "$resolved" ] && { printf '%s\n' "$resolved"; return 0; }
+	fi
+	printf '%s\n' "$AGY"
+}
 PER_ACCOUNT="${AGYX_PER_ACCOUNT:-0}"  # 0 = 不限
 COOLDOWN_MIN="${AGYX_COOLDOWN_MIN:-15}"  # 触发 429 后的短冷却分钟数，防 /usage 滞后复选；0 = 关闭
 # 账号自身不符合资格（地区、年龄、需验证、Token 失效）：只把该号标 bad，不暂停整池
@@ -134,6 +142,33 @@ sync_home() {
 		[ -e "$REAL_HOME/.gemini/$n" ] || continue
 		[ -e "$h/.gemini/$n" ] || [ -L "$h/.gemini/$n" ] || ln -s "$REAL_HOME/.gemini/$n" "$h/.gemini/$n"
 	done
+	# 共享会话态目录（仅目录软链，不软链 conversation_summaries.db 单文件以防 WAL 分裂；凭据/cache/log 仍按账号隔离）
+	if [ "${AGYX_SHARE_STATE:-0}" = 1 ]; then
+		local real_cli="$REAL_HOME/.gemini/antigravity-cli"
+		local acct_cli="$h/.gemini/antigravity-cli"
+		mkdir -p "$real_cli"
+		local sub tgt lnk
+		for sub in conversations presence brain annotations; do
+			tgt="$real_cli/$sub"
+			lnk="$acct_cli/$sub"
+			mkdir -p "$tgt"
+			if [ -L "$lnk" ]; then
+				[ "$(readlink "$lnk" 2>/dev/null || true)" = "$tgt" ] && continue
+			elif [ -d "$lnk" ]; then
+				python3 -I - "$lnk" "$tgt" <<'PY' 2>/dev/null || true
+import shutil, sys
+from pathlib import Path
+src_d, dst_d = Path(sys.argv[1]), Path(sys.argv[2])
+for item in list(src_d.iterdir()):
+    dst_item = dst_d / item.name
+    if not dst_item.exists():
+        shutil.move(str(item), str(dst_item))
+PY
+				rmdir "$lnk" 2>/dev/null || true
+			fi
+			[ -e "$lnk" ] || [ -L "$lnk" ] || ln -s "$tgt" "$lnk"
+		done
+	fi
 	# 默认补齐：免首次向导（onboarding.json）、默认主题（colorScheme）以及状态栏/窗口标题（均不覆盖用户自定义）
 	local sf="$h/.gemini/antigravity-cli/settings.json"
 	local obf="$h/.gemini/antigravity-cli/cache/onboarding.json"
@@ -257,6 +292,7 @@ acct_env() {
 	echo "AGYX_REAL_HOME=$REAL_HOME"
 	echo "TMPDIR=$(acct_dir "$a")/tmp"
 	echo "SSH_CONNECTION=${SSH_CONNECTION:-127.0.0.1 0 127.0.0.1 0}"
+	echo "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1"
 	echo "AGY_ACP_FORCE_FILE_STORAGE=1"
 	echo "AGY_CLI_DISABLE_AUTO_UPDATE=1"
 	proxy_env | tr ' ' '\n' | sed '/^\\$/d;/^$/d'
@@ -278,9 +314,9 @@ run_in() { # run_in <HOME 目录> <命令…>：用指定 HOME 跑
 	# 去掉调用方 Claude Code 会话的身份：agy 里的 shell 继承到它的话，lead 脚本会把 agy 当成那个 Claude 会话（2026-11-23 实测会漏）
 	local -a un=(-u CLAUDECODE -u CLAUDE_PID -u CLAUDE_EFFORT -u CCD_WORKER_AGENTS) v
 	for v in $(compgen -e | grep '^CLAUDE_CODE_'); do un+=(-u "$v"); done
-	env "${un[@]}" "${px[@]}" HOME="$h" GEMINI_HOME="$h/.gemini" AGYX_REAL_HOME="$REAL_HOME" TMPDIR="${AGYX_TMP:-$h/../tmp}" \
+	env "${un[@]}" ${px[@]+"${px[@]}"} HOME="$h" GEMINI_HOME="$h/.gemini" AGYX_REAL_HOME="$REAL_HOME" TMPDIR="${AGYX_TMP:-$h/../tmp}" \
 		SSH_CONNECTION="${SSH_CONNECTION:-127.0.0.1 0 127.0.0.1 0}" \
-		AGY_ACP_FORCE_FILE_STORAGE=1 AGY_CLI_DISABLE_AUTO_UPDATE=1 "$@"
+		AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 AGY_ACP_FORCE_FILE_STORAGE=1 AGY_CLI_DISABLE_AUTO_UPDATE=1 "$@"
 }
 
 # 从某个 HOME 的 agy 日志里读最近一次登录成功的邮箱（只看这一行，不碰登录文件）
@@ -371,6 +407,8 @@ list_accounts() {
 
 status_of() { cat "$ACC/$1/status" 2>/dev/null || echo ok; }
 
+lower() { printf "%s" "$1" | LC_ALL=C tr "A-Z" "a-z"; }
+
 plan_of() {
 	[ -f "$ACC/$1/plan" ] && head -n 1 "$ACC/$1/plan" 2>/dev/null | tr -d '\r'
 }
@@ -378,7 +416,7 @@ plan_of() {
 plan_short() {
 	local p low
 	p=$(plan_of "$1")
-	low="${p,,}"
+	low=$(lower "$p")
 	case "$low" in
 		"") echo "-" ;;
 		*ultra*) echo "Ultra" ;;
@@ -397,11 +435,11 @@ plan_matches() { # plan_matches <acct> <csv_prefs>
 	p=$(plan_of "$a")
 	[ -n "$p" ] || return 1
 	s=$(plan_short "$a")
-	lp="${p,,}"; ls="${s,,}"
+	lp=$(lower "$p"); ls=$(lower "$s")
 	local -a pitems=()
 	IFS=',' read -r -a pitems <<< "$prefs"
-	for item in "${pitems[@]}"; do
-		li="${item,,}"
+	for item in ${pitems[@]+"${pitems[@]}"}; do
+		li=$(lower "$item")
 		li="${li#"${li%%[![:space:]]*}"}"
 		li="${li%"${li##*[![:space:]]}"}"
 		[ -n "$li" ] || continue
@@ -433,7 +471,7 @@ list_accounts_sorted() {
 }
 
 # 模型属于哪一组额度：Claude / GPT 一组，Argon 一组，其余是 Gemini
-group_of() { case "${1,,}" in *claude*|*gpt*) echo "Claude and GPT models" ;; *argon*) echo "Argon" ;; *) echo "Gemini Models" ;; esac; }
+group_of() { case "$(lower "$1")" in *claude*|*gpt*) echo "Claude and GPT models" ;; *argon*) echo "Argon" ;; *) echo "Gemini Models" ;; esac; }
 group_key() {
 	case "$1" in
 		"Claude and GPT models") echo claude ;;
@@ -584,7 +622,7 @@ is_excluded() {
 	[ -n "$csv" ] || return 1
 	local -a items=()
 	IFS=',' read -r -a items <<< "$csv"
-	for item in "${items[@]}"; do
+	for item in ${items[@]+"${items[@]}"}; do
 		item="${item#"${item%%[![:space:]]*}"}"
 		item="${item%"${item##*[![:space:]]}"}"
 		[ -n "$item" ] && [ "$item" = "$a" ] && return 0
@@ -602,10 +640,10 @@ _try_pick_one() {
 			exhausted:*)
 				[ "$max" -gt 0 ] || return 1
 				exhausted_ready "$a" "$model" "$max" || return 1
-				say "$a 曾标记额度用尽，现自动刷新复查"
-				cmd_usage "$a" >&2
+				[ "${AGYX_QUIET:-0}" = 1 ] || say "$a 曾标记额度用尽，现自动刷新复查"
+				if [ "${AGYX_QUIET:-0}" = 1 ]; then cmd_usage "$a" >/dev/null 2>&1; else cmd_usage "$a" >&2; fi
 				[ -f "$ROOT/PAUSED" ] && return 2
-				usable "$a" "$model" || { say "$a 额度仍不足，换下一个"; return 1; }
+				usable "$a" "$model" || { [ "${AGYX_QUIET:-0}" = 1 ] || say "$a 额度仍不足，换下一个"; return 1; }
 				return 0
 				;;
 			*) return 1 ;;
@@ -615,10 +653,14 @@ _try_pick_one() {
 	if [ "$max" -gt 0 ]; then
 		age=$(( ( $(date +%s) - $(date -r "$f" +%s 2>/dev/null || echo 0) ) / 60 ))
 		if [ "$age" -ge "$max" ]; then
-			if [ -f "$f" ]; then say "$a 的额度缓存已过 ${age} 分钟，先刷新"; else say "$a 还没有额度缓存，先读一次"; fi
-			cmd_usage "$a" >&2
+			if [ "${AGYX_QUIET:-0}" != 1 ]; then
+				if [ -f "$f" ]; then say "$a 的额度缓存已过 ${age} 分钟，先刷新"; else say "$a 还没有额度缓存，先读一次"; fi
+				cmd_usage "$a" >&2
+			else
+				cmd_usage "$a" >/dev/null 2>&1
+			fi
 			[ -f "$ROOT/PAUSED" ] && return 2
-			usable "$a" "$model" || { say "$a 额度不足，换下一个"; return 1; }
+			usable "$a" "$model" || { [ "${AGYX_QUIET:-0}" = 1 ] || say "$a 额度不足，换下一个"; return 1; }
 		fi
 	fi
 	return 0
@@ -856,10 +898,10 @@ cmd_pick() {
 			*) [ -z "$model" ] && model="$1"; shift ;;
 		esac
 	done
-	case "${prefer,,}" in ""|none|off|0|auto) prefer="" ;; esac
+	case "$(lower "$prefer")" in ""|none|off|0|auto) prefer="" ;; esac
 	local -a ranked=()
-	mapfile -t ranked < <(list_accounts | rank_accounts_for_pick "$model" "$prefer" "$explain")
-	for a in "${ranked[@]}"; do
+	local _ln; while IFS= read -r _ln; do [ -n "$_ln" ] && ranked+=("$_ln"); done < <(list_accounts | rank_accounts_for_pick "$model" "$prefer" "$explain")
+	for a in ${ranked[@]+"${ranked[@]}"}; do
 		_try_pick_one "$a" "$model" "$max"; rc=$?
 		[ "$rc" -eq 0 ] && { echo "$a"; return 0; }
 		[ "$rc" -eq 2 ] && return 1
@@ -930,13 +972,14 @@ reason_of() {
 # 通过临时 statusLine 回调无消耗读取 plan_tier（约 4~6 秒、零 token、不碰凭据文件）
 PROBE_PLAN_ERR=""
 probe_plan() {
-	local a="$1" h out kind val
+	local a="$1" h out kind val agy_bin
 	PROBE_PLAN_ERR=""
 	[ -f "$(token_of "$ACC/$a/home")" ] || { PROBE_PLAN_ERR="缺少登录文件"; return 1; }
 	h=$(acct_home "$a")
 	mkdir -p "$ACC/$a/tmp"
 	sync_home "$h"
-	out=$(run_in "$h" python3 -I - "$AGY" <<'PY' 2>/dev/null
+	agy_bin=$(agy_for_account "$a") || { PROBE_PLAN_ERR="专用 agy 准备失败"; return 1; }
+	out=$(run_in "$h" python3 -I - "$agy_bin" <<'PY' 2>/dev/null
 import fcntl, json, os, pty, select, shlex, shutil, signal, struct, subprocess, sys, tempfile, termios, time
 
 agy_bin = sys.argv[1]
@@ -1067,7 +1110,7 @@ cmd_plan() {
 	else
 		list=("$which")
 	fi
-	for a in "${list[@]}"; do
+	for a in ${list[@]+"${list[@]}"}; do
 		[ -f "$(token_of "$ACC/$a/home")" ] || { say "没有账号 $a"; continue; }
 		[ $first = 1 ] || sleep 2
 		first=0
@@ -1092,15 +1135,16 @@ cmd_models_sync() {
 	else
 		list=("$which")
 	fi
-	for a in "${list[@]}"; do
+	for a in ${list[@]+"${list[@]}"}; do
 		[ -f "$(token_of "$ACC/$a/home")" ] || { say "没有账号 $a"; continue; }
 		[ $first = 1 ] || sleep 1
 		first=0
+		local agy_bin; agy_bin=$(agy_for_account "$a") || { printf '%-20s 专用 agy 准备失败\n' "$a"; continue; }
 		sync_home "$(acct_home "$a")"
 		local before_list; before_list=$(mktemp)
 		snapshot_log_files "$a" "$before_list"
 		local out rc=0
-		out=$( (cd /tmp && run_in "$(acct_home "$a")" "$AGY" models) </dev/null 2>&1) || rc=$?
+		out=$( (cd /tmp && run_in "$(acct_home "$a")" "$agy_bin" models) </dev/null 2>&1) || rc=$?
 		scan_logs "$a" "$before_list" ""; rm -f "$before_list"
 		if [ "$rc" -eq 0 ] && [ -n "$(printf '%s' "$out" | tr -d '[:space:]')" ]; then
 			printf '%s\n' "$out" > "$ACC/$a/models.txt"
@@ -1125,13 +1169,14 @@ cmd_usage() {
 	else
 		list=("$which")
 	fi
-	for a in "${list[@]}"; do
+	for a in ${list[@]+"${list[@]}"}; do
 		[ -f "$(token_of "$ACC/$a/home")" ] || { say "没有账号 $a"; continue; }
 		[ $first = 1 ] || sleep 20
 		first=0
+		local agy_bin; agy_bin=$(agy_for_account "$a") || return 1
 		local before_list; before_list=$(mktemp); sync_home "$(acct_home "$a")"
 		snapshot_log_files "$a" "$before_list"
-		local out; out=$( (cd /tmp && run_in "$(acct_home "$a")" "$AGY" -p "/usage") </dev/null 2>&1)
+		local out; out=$( (cd /tmp && run_in "$(acct_home "$a")" "$agy_bin" -p "/usage") </dev/null 2>&1)
 		scan_logs "$a" "$before_list" ""; rm -f "$before_list"
 		if printf '%s\n' "$out" | grep -q $'\t'; then
 			printf '%s\n' "$out" | grep $'\t' > "$ACC/$a/usage.tsv"
@@ -1218,9 +1263,9 @@ menu_pick() {
 		bad_hidden=0
 		# 可用账号按加权剩余额度排序置顶，其余按原序；默认隐藏 bad 账号防止小窗口滚出顶部
 		local -a ranked_nonbad=() seen_nonbad=()
-		mapfile -t ranked_nonbad < <(list_accounts | rank_accounts_for_pick "$model" "" 0)
+		local _ln; while IFS= read -r _ln; do [ -n "$_ln" ] && ranked_nonbad+=("$_ln"); done < <(list_accounts | rank_accounts_for_pick "$model" "" 0)
 		local -a g0=() g1=() g2=()
-		for a in "${ranked_nonbad[@]}"; do
+		for a in ${ranked_nonbad[@]+"${ranked_nonbad[@]}"}; do
 			if usable "$a" "$model"; then g0+=("$a"); else g1+=("$a"); fi
 		done
 		for a in $(list_accounts); do
@@ -1318,7 +1363,7 @@ take_slot() { # 占一个该账号的并发位，fd 9 持有到进程结束；PE
 }
 
 cmd_run() {
-	local acct="auto" safe=0 model="" prefer_plan="${AGYX_PREFER_PLAN:-}" args=()
+	local acct="auto" safe=0 model="" prefer_plan="${AGYX_PREFER_PLAN:-}" resume_cid="" has_skip_perm=0 args=()
 	while [ $# -gt 0 ]; do
 		case "$1" in
 			-a|--account)
@@ -1327,18 +1372,44 @@ cmd_run() {
 			--prefer-plan) prefer_plan="${2:-}"; shift $(($# >= 2 ? 2 : 1)) ;;
 			--prefer-plan=*) prefer_plan="${1#*=}"; shift ;;
 			--safe) safe=1; shift ;;
+			--dangerously-skip-permissions) has_skip_perm=1; args+=("$1"); shift ;;
+			--conversation|--resume|-r)
+				[ $# -ge 2 ] && { resume_cid="$2"; args+=("$1" "$2"); shift 2; } || { args+=("$1"); shift; } ;;
+			--conversation=*|--resume=*) resume_cid="${1#*=}"; args+=("$1"); shift ;;
 			--model) model="${2:-}"; [ $# -ge 2 ] && args+=("$1" "$2") || args+=("$1"); shift $(($# >= 2 ? 2 : 1)) ;;
 			--model=*) model="${1#*=}"; args+=("$1"); shift ;;
 			*) args+=("$1"); shift ;;
 		esac
 	done
+	if [ "$acct" = auto ] && [ ${#args[@]} -eq 1 ]; then
+		case "${args[0]}" in
+			--version|-v) exec "$AGY" "${args[@]}" ;;
+		esac
+	fi
 	check_paused
 	if [ "$acct" = "?" ]; then
 		acct=$(menu_pick "$model") || exit 130
-		say "使用账号 $acct"
+		[ "${AGYX_QUIET:-0}" = 1 ] || say "使用账号 $acct"
 	elif [ "$acct" = auto ]; then
-		acct=$(AGYX_PREFER_PLAN="$prefer_plan" cmd_pick "$model") || die "没有可用的账号（都标了 bad / exhausted 或额度用尽），agyx ls 查看"
-		say "使用账号 $acct"
+		if [ -n "$resume_cid" ] && [ "${AGYX_SHARE_STATE:-0}" != 1 ]; then
+			local owner=""
+			owner=$(find_conv_owner "$resume_cid")
+			if [ -n "$owner" ]; then
+				if usable "$owner" "$model"; then
+					acct="$owner"
+				else
+					local excl="${AGYX_EXCLUDE_ACCOUNTS:+${AGYX_EXCLUDE_ACCOUNTS},}${owner}" dst=""
+					if dst=$(AGYX_EXCLUDE_ACCOUNTS="$excl" AGYX_PREFER_PLAN="$prefer_plan" cmd_pick "$model"); then
+						[ "${AGYX_QUIET:-0}" = 1 ] || say "原属账号 $owner 不可用，自动移交会话 $resume_cid 到 $dst"
+						cmd_handoff "$resume_cid" "$dst" --from "$owner" --no-run >/dev/null && acct="$dst"
+					fi
+				fi
+			fi
+		fi
+		if [ "$acct" = auto ]; then
+			acct=$(AGYX_PREFER_PLAN="$prefer_plan" cmd_pick "$model") || die "没有可用的账号（都标了 bad / exhausted 或额度用尽），agyx ls 查看"
+		fi
+		[ "${AGYX_QUIET:-0}" = 1 ] || say "使用账号 $acct"
 	fi
 	[ -f "$(token_of "$ACC/$acct/home")" ] || die "没有账号 $acct（agyx ls 查看）"
 	if ! usable "$acct" "$model"; then
@@ -1353,11 +1424,12 @@ cmd_run() {
 	local h; h=$(acct_home "$acct"); sync_home "$h"; ensure_trusted_cwd "$h"
 	local sub="${args[0]:-}" extra=()
 	case "$sub" in
-		acp) extra=(--gemini-dir "$h/.gemini" --app-data-dir antigravity-cli); [ $safe = 1 ] || extra+=(--dangerously-skip-permissions)
-			args=(acp "${extra[@]}" "${args[@]:1}") ;;
+		acp) extra=(--gemini-dir "$h/.gemini" --app-data-dir antigravity-cli); [ $safe = 1 ] || [ $has_skip_perm = 1 ] || extra+=(--dangerously-skip-permissions)
+			args=(acp ${extra[@]+"${extra[@]}"} ${args[1]+"${args[@]:1}"}) ;;
 		agent|agents|changelog|help|install|mcp|mic-serve|models|plugin|plugins|remote-control|update) ;;
-		*) [ $safe = 1 ] || args=(--dangerously-skip-permissions "${args[@]}") ;;
+		*) [ $safe = 1 ] || [ $has_skip_perm = 1 ] || args=(--dangerously-skip-permissions ${args[@]+"${args[@]}"}) ;;
 	esac
+	local agy_bin; agy_bin=$(agy_for_account "$acct") || die "账号 $acct 的专用 agy 准备失败"
 	# 只有真正跑会话的调用占并发位；models、agent 这类查询子命令不占，避免被正在跑的会话卡住
 	case "$sub" in
 		agent|agents|changelog|help|install|mcp|models|plugin|plugins) ;;
@@ -1365,7 +1437,7 @@ cmd_run() {
 	esac
 	local before_list; before_list=$(mktemp)
 	snapshot_log_files "$acct" "$before_list"
-	run_in "$h" "$AGY" "${args[@]}"
+	run_in "$h" "$agy_bin" ${args[@]+"${args[@]}"}
 	local rc=$?
 	scan_logs "$acct" "$before_list" "$model" || rc=$((rc ? rc : 1))
 	rm -f "$before_list"
@@ -1463,6 +1535,10 @@ dst_conv_dir = dst_root / "conversations"
 dst_conv_dir.mkdir(parents=True, exist_ok=True)
 dst_db = dst_conv_dir / f"{cid}.db"
 
+if dst_db.exists() and os.path.samefile(src_db, dst_db):
+    print("shared-state")
+    sys.exit(0)
+
 if dst_db.is_file() and not force:
     src_mt = max(src_db.stat().st_mtime, (src_db.with_name(f"{cid}.db-wal").stat().st_mtime if src_db.with_name(f"{cid}.db-wal").is_file() else 0))
     dst_mt = max(dst_db.stat().st_mtime, (dst_db.with_name(f"{cid}.db-wal").stat().st_mtime if dst_db.with_name(f"{cid}.db-wal").is_file() else 0))
@@ -1549,7 +1625,7 @@ PY
 		printf '\n'
 		return 0
 	fi
-	cmd_run -a "$dst" --conversation "$cid" "${pass_args[@]}"
+	cmd_run -a "$dst" --conversation "$cid" ${pass_args[@]+"${pass_args[@]}"}
 }
 
 # ---------- 验证链接提取与验证后复查（verify） ----------
@@ -1597,9 +1673,10 @@ cmd_verify() {
 	fi
 	if [ "$refresh" -eq 1 ]; then
 		say "在线探测 $a（隔离模式，不触发整池暂停）…"
+		local agy_bin; agy_bin=$(agy_for_account "$a") || return 1
 		local before_list; before_list=$(mktemp); sync_home "$(acct_home "$a")"
 		snapshot_log_files "$a" "$before_list"
-		local out; out=$( (cd /tmp && run_in "$(acct_home "$a")" "$AGY" -p "/usage") </dev/null 2>&1)
+		local out; out=$( (cd /tmp && run_in "$(acct_home "$a")" "$agy_bin" -p "/usage") </dev/null 2>&1)
 		rm -f "$before_list"
 		if printf '%s\n' "$out" | grep -q $'\t'; then
 			printf '%s\n' "$out" | grep $'\t' > "$ACC/$a/usage.tsv"
@@ -1632,13 +1709,14 @@ cmd_verify() {
 
 # ---------- 服务端数据上传开关（Enable Telemetry） ----------
 set_account_telemetry() {
-	local a="$1" want="${2:-off}" h res
+	local a="$1" want="${2:-off}" h agy_bin res
 	[ -f "$(token_of "$ACC/$a/home")" ] || { echo "missing"; return 1; }
 	h=$(acct_home "$a")
 	mkdir -p "$ACC/$a/tmp"
 	sync_home "$h"
 	(cd /tmp && ensure_trusted_cwd "$h")
-	res=$(run_in "$h" python3 -I - "$AGY" "$want" <<'PY' 2>/dev/null
+	agy_bin=$(agy_for_account "$a") || { echo "bin_err"; return 1; }
+	res=$(run_in "$h" python3 -I - "$agy_bin" "$want" <<'PY' 2>/dev/null
 import fcntl, os, pty, re, select, signal, struct, subprocess, sys, termios, time
 
 agy_bin, want = sys.argv[1], sys.argv[2]
@@ -1762,7 +1840,7 @@ cmd_telemetry() {
 	else
 		list=("$which")
 	fi
-	for a in "${list[@]}"; do
+	for a in ${list[@]+"${list[@]}"}; do
 		[ -f "$(token_of "$ACC/$a/home")" ] || { say "没有账号 $a"; continue; }
 		if res=$(set_account_telemetry "$a" "$action"); then
 			printf '%-20s Enable Telemetry: %s\n' "$a" "$res"
@@ -1779,7 +1857,9 @@ case "${1:-}" in
 	ls|list) cmd_ls ;;
 	usage|quota) shift; check_paused; cmd_usage "$@" ;;
 	plan|plans|tier) shift; check_paused; cmd_plan "$@" ;;
-	models-sync|models) shift; check_paused; cmd_models_sync "$@" ;;
+	--version|-v) exec "$AGY" "$@" ;;
+	models-sync) shift; check_paused; cmd_models_sync "$@" ;;
+	models) if [ "${AGYX_QUIET:-0}" = 1 ]; then cmd_run "$@"; else shift; check_paused; cmd_models_sync "$@"; fi ;;
 	pick) shift; cmd_pick "$@" ;;
 	verify) shift; cmd_verify "$@" ;;
 	telemetry) shift; check_paused; cmd_telemetry "$@" ;;
