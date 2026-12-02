@@ -71,7 +71,10 @@ agx/
 │   └── agx-appeal-watch    # 隔离式异常/申诉账号定期存活巡检（恢复时自动落盘 usage.tsv 与 plan）
 ├── config/
 │   ├── statusline.sh       # Antigravity CLI 3 行状态栏（模型、上下文、TPS、5h/周额度、目录/分支）
-│   └── title.sh            # 终端窗口标题脚本
+│   ├── title.sh            # 终端窗口标题脚本
+│   └── hooks/
+│       ├── rehydrate_after_compact.py  # PreInvocation Hook：压缩后无损回水 + 跨 /fork 祖先溯源
+│       └── silent_turn_nudge.py        # PreInvocation Hook：长工具链防静默轻推
 ├── tests/
 │   └── test_agx.py         # 隔离环境单元测试与脱敏守卫
 ├── config.env.example      # ~/.config/agx/config.env 配置模板
@@ -89,10 +92,13 @@ cd ~/Code/agx
 # 仅安装核心 CLI（agx / agyx / agx-web / agx-appeal-watch）
 ./install.sh
 
-# 安装全套（含状态栏、窗口标题、agx-kaboo-sync 和默认 ~/.config/agx/config.env）
+# 安装全套（含状态栏、窗口标题、PreInvocation Hooks、agx-kaboo-sync 和默认 ~/.config/agx/config.env）
 ./install.sh --all
 
-# 卸载（仅移除由本仓库创建的软链，不删账号池数据与配置文件）
+# 仅追加安装压缩回水与防静默 Hooks（安全合并进 ~/.gemini/config/hooks.json，不覆盖已有 Hook）
+./install.sh --with-hooks
+
+# 卸载（仅移除由本仓库创建的软链与对应 hooks.json 条目，不删账号池数据与配置文件）
 ./install.sh --uninstall
 ```
 
@@ -238,6 +244,13 @@ agx-appeal-watch --dry-run
 # 自动扫描池中所有 bad: 账号并接入自定义通知脚本
 agx-appeal-watch --notify-cmd '/path/to/notify.sh'
 ```
+
+#### `config/hooks/`：Antigravity CLI `PreInvocation` Hooks
+
+通过 `./install.sh --with-hooks`（或 `--all`）软链至 `~/.gemini/config/hooks/` 并安全合并进 `~/.gemini/config/hooks.json`（保留用户已有的其他 Hook，不覆盖）：
+
+- **`rehydrate_after_compact.py`（`post-compact-rehydrate`）**：检测到长对话触发上下文压缩（`CHECKPOINT`）后，自动从本地 `transcript_full.jsonl` 与磁盘回水用户请求时间线、压缩前最近对话原文、相关 `SKILL.md`/规格文档与近期读写文件（支持跨 `/fork` 祖先溯源与 44 KB 自动分片防超限，幂等不重复注入）。
+- **`silent_turn_nudge.py`（`silent-turn-nudge`）**：当模型连续多步静默调用工具未输出进度时，注入一条轻量 `[进度轻推]` 系统提示（默认阈值 `AGY_SILENT_NUDGE_TURNS=5`、`AGY_SILENT_NUDGE_SECONDS=60`、`AGY_SILENT_NUDGE_MAX=1`）。
 
 ## 运行测试
 

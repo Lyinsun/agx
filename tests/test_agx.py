@@ -24,6 +24,8 @@ AGX_WEB_BIN = REPO_ROOT / "bin" / "agx-web"
 KABOO_SYNC_BIN = REPO_ROOT / "bin" / "agx-kaboo-sync"
 APPEAL_WATCH_BIN = REPO_ROOT / "bin" / "agx-appeal-watch"
 STATUSLINE_SH = REPO_ROOT / "config" / "statusline.sh"
+REHYDRATE_HOOK = REPO_ROOT / "config" / "hooks" / "rehydrate_after_compact.py"
+SILENT_NUDGE_HOOK = REPO_ROOT / "config" / "hooks" / "silent_turn_nudge.py"
 INSTALL_SH = REPO_ROOT / "install.sh"
 
 
@@ -766,6 +768,10 @@ class AgxCompanionToolsTests(unittest.TestCase):
     def test_install_and_uninstall_isolated(self) -> None:
         fake_home = self.tmp / "install_home"
         fake_home.mkdir()
+        hooks_json = fake_home / ".gemini" / "config" / "hooks.json"
+        hooks_json.parent.mkdir(parents=True, exist_ok=True)
+        existing_custom = {"custom-hook": {"PreInvocation": [{"type": "command", "command": "echo ok"}]}}
+        hooks_json.write_text(json.dumps(existing_custom) + "\n", encoding="utf-8")
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(fake_home)}
 
         r_in = subprocess.run(["bash", str(INSTALL_SH), "--all"], env=env, capture_output=True, text=True, timeout=15)
@@ -779,18 +785,100 @@ class AgxCompanionToolsTests(unittest.TestCase):
             ".local/bin/agx-kaboo-sync",
             ".gemini/config/statusline.sh",
             ".gemini/config/title.sh",
+            ".gemini/config/hooks/rehydrate_after_compact.py",
+            ".gemini/config/hooks/silent_turn_nudge.py",
         ):
             p = fake_home / rel
             self.assertTrue(p.is_symlink(), f"missing symlink {rel}")
         self.assertTrue((fake_home / ".config" / "agx" / "config.env").is_file())
 
+        merged = json.loads(hooks_json.read_text(encoding="utf-8"))
+        self.assertEqual(merged.get("custom-hook"), existing_custom["custom-hook"])
+        self.assertIn("post-compact-rehydrate", merged)
+        self.assertIn("silent-turn-nudge", merged)
+
         r_un = subprocess.run(["bash", str(INSTALL_SH), "--uninstall"], env=env, capture_output=True, text=True, timeout=15)
         self.assertEqual(r_un.returncode, 0, r_un.stderr)
-        for rel in (".local/bin/agx", ".local/bin/agyx", ".local/bin/agx-tui", ".gemini/config/statusline.sh"):
+        for rel in (
+            ".local/bin/agx",
+            ".local/bin/agyx",
+            ".local/bin/agx-tui",
+            ".gemini/config/statusline.sh",
+            ".gemini/config/hooks/rehydrate_after_compact.py",
+            ".gemini/config/hooks/silent_turn_nudge.py",
+        ):
             p = fake_home / rel
             self.assertFalse(p.exists() or p.is_symlink(), f"not removed: {rel}")
+        after_un = json.loads(hooks_json.read_text(encoding="utf-8"))
+        self.assertEqual(after_un.get("custom-hook"), existing_custom["custom-hook"])
+        self.assertNotIn("post-compact-rehydrate", after_un)
+        self.assertNotIn("silent-turn-nudge", after_un)
         # Uninstall keeps user config.env intact
         self.assertTrue((fake_home / ".config" / "agx" / "config.env").is_file())
+
+    def test_preinvocation_hooks_contract(self) -> None:
+        conv_dir = self.tmp / "brain" / "11111111-2222-3333-4444-555555555555" / ".system_generated" / "logs"
+        conv_dir.mkdir(parents=True)
+        t_compact = conv_dir / "transcript.jsonl"
+        t_full = conv_dir / "transcript_full.jsonl"
+        rows = [
+            {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>Keep this requirement</USER_REQUEST>", "created_at": "2026-12-01T10:00:00Z"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Working on it.", "created_at": "2026-12-01T10:00:02Z"},
+            {"step_index": 2, "type": "CHECKPOINT", "created_at": "2026-12-01T10:00:05Z"},
+        ]
+        jsonl = "\n".join(json.dumps(r) for r in rows) + "\n"
+        t_compact.write_text(jsonl, encoding="utf-8")
+        t_full.write_text(jsonl, encoding="utf-8")
+
+        payload = {"conversationId": "11111111-2222-3333-4444-555555555555", "transcriptPath": str(t_compact)}
+        r1 = subprocess.run(["python3", str(REHYDRATE_HOOK)], input=json.dumps(payload), capture_output=True, text=True, timeout=10)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        out1 = json.loads(r1.stdout)
+        self.assertIn("injectSteps", out1)
+        msg1 = out1["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("[POST-COMPACT REHYDRATION v1 | checkpoint=2]", msg1)
+        self.assertIn("Keep this requirement", msg1)
+
+        # Idempotent on same checkpoint
+        r2 = subprocess.run(["python3", str(REHYDRATE_HOOK)], input=json.dumps(payload), capture_output=True, text=True, timeout=10)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(json.loads(r2.stdout), {})
+
+        # Silent nudge hook: triggers after 5 silent tool turns, skips invocationNum=1 and after spoken reply
+        t_nudge = conv_dir / "nudge.jsonl"
+        nudge_rows = [
+            {"step_index": 0, "type": "USER_INPUT", "content": "Run checks", "created_at": "2026-12-01T10:00:00Z"},
+        ] + [
+            {"step_index": i, "type": "PLANNER_RESPONSE", "content": "", "tool_calls": [{"name": "read_file"}], "created_at": f"2026-12-01T10:00:0{i}Z"}
+            for i in range(1, 6)
+        ]
+        t_nudge.write_text("\n".join(json.dumps(r) for r in nudge_rows) + "\n", encoding="utf-8")
+
+        n1 = subprocess.run(
+            ["python3", str(SILENT_NUDGE_HOOK)],
+            input=json.dumps({"invocationNum": 1, "transcriptPath": str(t_nudge)}),
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(json.loads(n1.stdout), {})
+
+        n2 = subprocess.run(
+            ["python3", str(SILENT_NUDGE_HOOK)],
+            input=json.dumps({"invocationNum": 6, "transcriptPath": str(t_nudge)}),
+            capture_output=True, text=True, timeout=10,
+        )
+        out_n2 = json.loads(n2.stdout)
+        self.assertIn("injectSteps", out_n2)
+        self.assertIn("[进度轻推]", out_n2["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # After spoken response, silence counter resets
+        nudge_rows.append({"step_index": 6, "type": "PLANNER_RESPONSE", "content": "已更新进度", "created_at": "2026-12-01T10:00:09Z"})
+        t_nudge.write_text("\n".join(json.dumps(r) for r in nudge_rows) + "\n", encoding="utf-8")
+        n3 = subprocess.run(
+            ["python3", str(SILENT_NUDGE_HOOK)],
+            input=json.dumps({"invocationNum": 7, "transcriptPath": str(t_nudge)}),
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(json.loads(n3.stdout), {})
 
     def test_no_personal_or_internal_leaks(self) -> None:
         import re
