@@ -585,6 +585,296 @@ printf 'Gemini Models\\tFive Hour Limit Remaining\\t100%%\\t{future}\\n'
         self.assertEqual(r_res.returncode, 0, r_res.stderr)
         self.assertIn("使用账号 acct_b", r_res.stderr)
 
+    def test_3501_subscription_required_acct_bad_no_pool_pause(self) -> None:
+        cases = [
+            (
+                "acct_3501",
+                "403 PERMISSION_DENIED: You do not have a valid license of this product (#3501)",
+                "bad:无有效许可:",
+            ),
+            (
+                "acct_sub",
+                '{"error": {"status": "PERMISSION_DENIED", "reason": "SUBSCRIPTION_REQUIRED"}}',
+                "bad:无有效许可:",
+            ),
+            (
+                "acct_loc",
+                "E1203 14:59:01 Account ineligible: UNSUPPORTED_LOCATION",
+                "bad:地区不支持:",
+            ),
+        ]
+        for name, log_line, expected_prefix in cases:
+            acc = make_account(self.pool, name, plan="Google AI Pro")
+            r = self.run_agx(["-a", name, "-p", "hi"], {"FAKE_LOG_LINE": log_line})
+            self.assertNotEqual(r.returncode, 0, f"{name} should return non-zero on acct_bad")
+            st = (acc / "status").read_text(encoding="utf-8").strip()
+            self.assertTrue(st.startswith(expected_prefix), f"{name} got status {st}")
+            self.assertFalse((self.pool / "PAUSED").exists(), f"{name} must not create PAUSED")
+
+        # TOS_VIOLATION must still trigger pool-wide PAUSED
+        acc_tos = make_account(self.pool, "acct_tos", plan="Google AI Ultra")
+        r_tos = self.run_agx(
+            ["-a", "acct_tos", "-p", "hi"],
+            {"FAKE_LOG_LINE": "E1203 15:00:00 Account suspended: TOS_VIOLATION"},
+        )
+        self.assertNotEqual(r_tos.returncode, 0)
+        self.assertTrue((acc_tos / "status").read_text(encoding="utf-8").startswith("bad:"))
+        self.assertTrue((self.pool / "PAUSED").is_file(), "TOS_VIOLATION must trigger PAUSED")
+
+    def test_auto_switch_on_acct_bad_and_explicit_account_no_switch(self) -> None:
+        future = "2099-01-01T00:00:00Z"
+        # Smart fake agy: looks at $HOME to decide whether this account fails or succeeds
+        smart_agy = self.tmp / "smart_agy"
+        inv_log = self.tmp / "invocations.log"
+        write_executable(
+            smart_agy,
+            f"""#!/usr/bin/env bash
+set -e
+acct=$(basename "$(dirname "$HOME")")
+printf '%s\\t%s\\n' "$acct" "$*" >> {str(inv_log)!r}
+logdir="$HOME/.gemini/antigravity-cli/log"
+mkdir -p "$logdir"
+logfile="$logdir/cli-20990101_$$.log"
+if [ "${{1:-}}" = "-p" ] && [ "${{2:-}}" = "/usage" ]; then
+    if [ "$acct" = "u_preflight_3501" ]; then
+        printf 'E1203 14:59:01 403 You do not have a valid license of this product (#3501)\\n' > "$logfile"
+        exit 1
+    fi
+    printf 'Gemini Models\\tFive Hour\\t100%%\\t{future}\\n'
+    exit 0
+fi
+case "$acct" in
+    u1_3501)
+        printf 'E1203 14:59:01 403 PERMISSION_DENIED: valid license of this product (#3501) SUBSCRIPTION_REQUIRED\\n' > "$logfile"
+        exit 1
+        ;;
+    u2_loc)
+        printf 'E1203 14:59:02 UNSUPPORTED_LOCATION\\n' > "$logfile"
+        exit 1
+        ;;
+    u3_ig)
+        printf 'W1203 14:59:03 oauth2: "invalid_grant"\\n' > "$logfile"
+        exit 1
+        ;;
+    u4_elig)
+        printf 'E1203 14:59:04 Eligibility check failed\\n' > "$logfile"
+        exit 1
+        ;;
+    u_ok)
+        echo "OK_FROM:$acct"
+        exit 0
+        ;;
+esac
+""",
+        )
+
+        # 1. -a auto isolates u1_3501 and u2_loc in sequence and switches to u_ok
+        make_account(self.pool, "u1_3501", plan="Google AI Ultra", usage_rows=[("Gemini Models", "Five Hour", "100%", future)], last_used=10)
+        make_account(self.pool, "u2_loc", plan="Google AI Ultra", usage_rows=[("Gemini Models", "Five Hour", "99%", future)], last_used=20)
+        make_account(self.pool, "u_ok", plan="Google AI Pro", usage_rows=[("Gemini Models", "Five Hour", "100%", future)], last_used=30)
+
+        r = self.run_agx(["-a", "auto", "-p", "hello"], {"AGYX_AGY": str(smart_agy)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("OK_FROM:u_ok", r.stdout)
+        self.assertTrue((self.pool / "accounts" / "u1_3501" / "status").read_text(encoding="utf-8").startswith("bad:无有效许可:"))
+        self.assertTrue((self.pool / "accounts" / "u2_loc" / "status").read_text(encoding="utf-8").startswith("bad:地区不支持:"))
+        self.assertEqual((self.pool / "accounts" / "u_ok" / "status").read_text(encoding="utf-8").strip(), "ok")
+        self.assertFalse((self.pool / "PAUSED").exists())
+        self.assertIn("自动切换到", r.stderr)
+
+        # 2. Explicit -a <fixed> must NOT silently switch to u_ok
+        (self.pool / "accounts" / "u1_3501" / "status").write_text("ok\n", encoding="utf-8")
+        inv_log.write_text("", encoding="utf-8")
+        r_exp = self.run_agx(["-a", "u1_3501", "-p", "hello"], {"AGYX_AGY": str(smart_agy)})
+        self.assertNotEqual(r_exp.returncode, 0)
+        self.assertNotIn("OK_FROM:u_ok", r_exp.stdout)
+        self.assertTrue((self.pool / "accounts" / "u1_3501" / "status").read_text(encoding="utf-8").startswith("bad:无有效许可:"))
+        self.assertFalse((self.pool / "PAUSED").exists())
+        self.assertIn("未自动切号", r_exp.stderr)
+        self.assertNotIn("u_ok\t", inv_log.read_text(encoding="utf-8"))
+
+        # 3. Interactive mode past startup window (AGYX_STARTUP_RETRY_SEC=0) must NOT silently rerun
+        (self.pool / "accounts" / "u1_3501" / "status").write_text("ok\n", encoding="utf-8")
+        inv_log.write_text("", encoding="utf-8")
+        r_int = self.run_agx(
+            ["-a", "auto"],
+            {"AGYX_AGY": str(smart_agy), "AGYX_STARTUP_RETRY_SEC": "0"},
+        )
+        self.assertNotEqual(r_int.returncode, 0)
+        self.assertNotIn("OK_FROM:u_ok", r_int.stdout)
+        self.assertNotIn("u_ok\t", inv_log.read_text(encoding="utf-8"))
+
+        # 4. Retry cap stops gracefully without infinite loop
+        make_account(self.pool, "u3_ig", plan="Google AI Ultra", usage_rows=[("Gemini Models", "Five Hour", "98%", future)], last_used=15)
+        make_account(self.pool, "u4_elig", plan="Google AI Ultra", usage_rows=[("Gemini Models", "Five Hour", "97%", future)], last_used=16)
+        (self.pool / "accounts" / "u1_3501" / "status").write_text("ok\n", encoding="utf-8")
+        (self.pool / "accounts" / "u2_loc" / "status").write_text("ok\n", encoding="utf-8")
+        inv_log.write_text("", encoding="utf-8")
+        r_cap = self.run_agx(
+            ["-p", "hello"],
+            {"AGYX_AGY": str(smart_agy), "AGYX_AUTO_RETRY_MAX": "1"},
+        )
+        self.assertNotEqual(r_cap.returncode, 0)
+        self.assertIn("重试上限", r_cap.stderr)
+        self.assertNotIn("OK_FROM:u_ok", r_cap.stdout)
+        self.assertFalse((self.pool / "PAUSED").exists())
+
+        # 5. Preflight AGYX_REFRESH_MIN=30 isolates #3501 during cmd_usage and picks u_ok without PAUSED
+        for bad_n in ("u1_3501", "u2_loc", "u3_ig", "u4_elig"):
+            (self.pool / "accounts" / bad_n / "status").write_text("bad:test:2026-12-03\n", encoding="utf-8")
+        make_account(self.pool, "u_preflight_3501", plan="Google AI Ultra")
+        r_pre = self.run_agx(
+            ["-a", "auto", "-p", "hello"],
+            {"AGYX_AGY": str(smart_agy), "AGYX_REFRESH_MIN": "30"},
+        )
+        self.assertEqual(r_pre.returncode, 0, r_pre.stderr)
+        self.assertIn("OK_FROM:u_ok", r_pre.stdout)
+        self.assertTrue((self.pool / "accounts" / "u_preflight_3501" / "status").read_text(encoding="utf-8").startswith("bad:无有效许可:"))
+        self.assertFalse((self.pool / "PAUSED").exists())
+
+    def test_tail_scan_offset_already_bad_and_resumed_at(self) -> None:
+        # 1. Historical long log containing old TOS_VIOLATION and #3501 before initial offset
+        acc = make_account(self.pool, "acct_hist", plan="Google AI Ultra")
+        log_dir = acc / "home" / ".gemini" / "antigravity-cli" / "log"
+        hist_log = log_dir / "cli-20261124_175526.log"
+        old_lines = [
+            "E1124 10:00:00 Account disabled due to TOS_VIOLATION",
+            "E1124 10:00:01 You do not have a valid license of this product (#3501)",
+        ] + [f"I1124 10:01:{i:02d} padding history line {i}" for i in range(40)]
+        hist_log.write_text("\n".join(old_lines) + "\n", encoding="utf-8")
+
+        append_agy = self.tmp / "append_agy"
+        write_executable(
+            append_agy,
+            """#!/usr/bin/env bash
+set -e
+logdir="$HOME/.gemini/antigravity-cli/log"
+mkdir -p "$logdir"
+if [ -n "${APPEND_FILE:-}" ] && [ -n "${APPEND_TEXT:-}" ]; then
+    printf '%s\\n' "$APPEND_TEXT" >> "$logdir/$APPEND_FILE"
+fi
+if [ -n "${TRUNCATE_FILE:-}" ] && [ -n "${TRUNCATE_TEXT:-}" ]; then
+    printf '%s\\n' "$TRUNCATE_TEXT" > "$logdir/$TRUNCATE_FILE"
+fi
+echo "APPEND_DONE"
+""",
+        )
+
+        # Appending harmless line after initial offset must ignore old TOS_VIOLATION/#3501
+        r_ok = self.run_agx(
+            ["-a", "acct_hist", "-p", "hi"],
+            {
+                "AGYX_AGY": str(append_agy),
+                "APPEND_FILE": "cli-20261124_175526.log",
+                "APPEND_TEXT": "I1203 15:00:00 session completed ok",
+            },
+        )
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertEqual((acc / "status").read_text(encoding="utf-8").strip(), "ok")
+        self.assertFalse((self.pool / "PAUSED").exists())
+
+        # Appending a NEW #3501 after initial offset catches it as acct_bad (no PAUSED)
+        r_new_3501 = self.run_agx(
+            ["-a", "acct_hist", "-p", "hi"],
+            {
+                "AGYX_AGY": str(append_agy),
+                "APPEND_FILE": "cli-20261124_175526.log",
+                "APPEND_TEXT": "E1203 15:05:00 You do not have a valid license of this product (#3501)",
+            },
+        )
+        self.assertNotEqual(r_new_3501.returncode, 0)
+        self.assertTrue((acc / "status").read_text(encoding="utf-8").startswith("bad:无有效许可:"))
+        self.assertFalse((self.pool / "PAUSED").exists())
+
+        # 2. Already-bad account exiting with TOS_VIOLATION must NOT trigger PAUSED or clobber status
+        old_bad_st = "bad:无有效许可:2026-12-03T14:00:00+0800"
+        (acc / "status").write_text(old_bad_st + "\n", encoding="utf-8")
+        r_bad_exit = self.run_agx(
+            ["-a", "acct_hist", "-p", "hi"],
+            {"FAKE_LOG_LINE": "E1203 15:10:00 Account suspended: TOS_VIOLATION"},
+        )
+        self.assertEqual(r_bad_exit.returncode, 0, r_bad_exit.stderr)
+        self.assertFalse((self.pool / "PAUSED").exists())
+        self.assertEqual((acc / "status").read_text(encoding="utf-8").strip(), old_bad_st)
+
+        # 3. Truncated/rotated log file (shorter than initial offset) is scanned from offset 0
+        acc_rot = make_account(self.pool, "acct_rot", plan="Google AI Pro")
+        rot_log = acc_rot / "home" / ".gemini" / "antigravity-cli" / "log" / "cli-rot.log"
+        rot_log.write_text("I1203 " + ("x" * 400) + "\n", encoding="utf-8")
+        r_rot = self.run_agx(
+            ["-a", "acct_rot", "-p", "hi"],
+            {
+                "AGYX_AGY": str(append_agy),
+                "TRUNCATE_FILE": "cli-rot.log",
+                "TRUNCATE_TEXT": "E1203 15:15:00 TOS_VIOLATION",
+            },
+        )
+        self.assertNotEqual(r_rot.returncode, 0)
+        self.assertTrue((self.pool / "PAUSED").is_file())
+        self.assertEqual(self.run_agx(["resume"]).returncode, 0)
+        self.assertFalse((self.pool / "PAUSED").exists())
+
+        # 4. Stale process started BEFORE `agx resume` exiting afterward must NOT re-write PAUSED
+        acc_hang = make_account(self.pool, "acct_hang", plan="Google AI Pro")
+        ready_flag = self.tmp / "hang_ready"
+        go_flag = self.tmp / "hang_go"
+        hang_agy = self.tmp / "hang_agy"
+        write_executable(
+            hang_agy,
+            f"""#!/usr/bin/env bash
+set -e
+logdir="$HOME/.gemini/antigravity-cli/log"
+mkdir -p "$logdir"
+printf 'E1203 14:50:00 TOS_VIOLATION\\n' > "$logdir/cli-hang.log"
+touch {str(ready_flag)!r}
+for _ in $(seq 1 100); do
+    [ -f {str(go_flag)!r} ] && break
+    sleep 0.05
+done
+exit 1
+""",
+        )
+        proc = subprocess.Popen(
+            ["bash", str(AGX_BIN), "-a", "acct_hang", "-p", "hi"],
+            env=self.base_env({"AGYX_AGY": str(hang_agy)}),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            for _ in range(100):
+                if ready_flag.exists():
+                    break
+                time.sleep(0.05)
+            self.assertTrue(ready_flag.exists(), "hang_agy did not signal ready")
+            # Ensure RESUMED_AT is strictly after hang process start_ts
+            time.sleep(0.05)
+            (self.pool / "PAUSED").write_text("2026-12-03T14:55:00 manual pause\n", encoding="utf-8")
+            r_res = self.run_agx(["resume"])
+            self.assertEqual(r_res.returncode, 0, r_res.stderr)
+            self.assertTrue((self.pool / "RESUMED_AT").is_file())
+            go_flag.write_text("go\n", encoding="utf-8")
+            out, err = proc.communicate(timeout=10)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse((self.pool / "PAUSED").exists(), f"stale pre-resume exit re-created PAUSED: {err}")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+        # Fresh run AFTER agx resume encountering TOS_VIOLATION must still trigger PAUSED
+        acc_fresh = make_account(self.pool, "acct_fresh", plan="Google AI Pro")
+        r_fresh = self.run_agx(
+            ["-a", "acct_fresh", "-p", "hi"],
+            {"FAKE_LOG_LINE": "E1203 15:30:00 TOS_VIOLATION"},
+        )
+        self.assertNotEqual(r_fresh.returncode, 0)
+        self.assertTrue((self.pool / "PAUSED").is_file())
+
 
 class AgxCompanionToolsTests(unittest.TestCase):
     def setUp(self) -> None:

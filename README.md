@@ -206,10 +206,10 @@ agx handoff <会话ID> --no-run
 
 ### 4. 风控与暂停恢复
 
-- 单次运行的日志中若出现 `valid license of this product`、`TOS_VIOLATION` 或 `violation of Terms of Service`，该账号会标记为 `bad:` 并自动写入 `$AGYX_ROOT/PAUSED` 暂停整池；人工确认后运行 `agx resume` 恢复。
-- 单账号资格不符（地区限制、年龄未验证等）只将该账号标为 `bad:`，不暂停整池。
+- 单次运行的日志中若出现 `TOS_VIOLATION` 或 `violation of Terms of Service`，该账号会标记为 `bad:` 并自动写入 `$AGYX_ROOT/PAUSED` 暂停整池；人工确认后运行 `agx resume` 恢复。
+- 单账号自身无有效许可（`valid license of this product` / `SUBSCRIPTION_REQUIRED` / `#3501`）或资格不符（`UNSUPPORTED_LOCATION`、地区限制、年龄未验证、`VALIDATION_REQUIRED`、`invalid_grant`）只将该账号标为 `bad:` 隔离出池，不暂停整池；`-a auto` 启动/预检或非交互 `-p` 阶段命中此类单号报错会自动隔离并切换到下一个可用账号。
 - 429 额度耗尽按模型组隔离（`exhausted:gemini` / `exhausted:claude` / `exhausted:argon`），只过滤该模型组并写入对应冷却文件 `last_429.<组>`，不影响其他模型组。
-- `scan_logs` 仅扫描本次进程新创建的 `cli-*.log` 中 `E` 级推理报错，不会因同账号并发老会话的历史日志或后台 `writeTrajectoryAcls` 偶发 429 产生误判。
+- `scan_logs` 基于运行前记录的日志文件起始字节偏移与时间戳，仅扫描本次运行新增的日志内容（已标 `bad` 账号及早于 `agx resume` 的过期进程不再重复写入 `PAUSED`），不会因历史长日志或后台 `writeTrajectoryAcls` 偶发 429 产生误判。
 
 ### 5. 配套小工具
 

@@ -39,7 +39,7 @@
 #   AGYX_PROXY：默认 keep（沿用当前 shell 代理）；可设为 http://127.0.0.1:7890 等固定出口，或写入 ~/.config/agx/config.env
 # 选号规则（auto）：默认 spread 按 (套餐权重×剩余额度)/(1+活跃会话数) + LRU 动态轮转（设为 order 时按固定顺序用尽再换）；
 #   并发默认不限；要限时设 AGYX_PER_ACCOUNT=N，占满就等，不换号。
-# 风控：一次运行的日志里出现无有效许可 403、TOS_VIOLATION 时，把该号标 bad 并暂停整池，只能人工 resume；账号自身资格不符仅标该号 bad。
+# 风控：一次运行的日志里出现 TOS_VIOLATION 时，把该号标 bad 并暂停整池，只能人工 resume；账号自身无有效许可（#3501 / SUBSCRIPTION_REQUIRED）或资格不符仅标该号 bad。
 # 不读取、不打印任何登录文件的内容。
 set -u
 
@@ -100,10 +100,10 @@ agy_for_account() {
 }
 PER_ACCOUNT="${AGYX_PER_ACCOUNT:-0}"  # 0 = 不限
 COOLDOWN_MIN="${AGYX_COOLDOWN_MIN:-15}"  # 触发 429 后的短冷却分钟数，防 /usage 滞后复选；0 = 关闭
-# 账号自身不符合资格（地区、年龄、需验证、Token 失效）：只把该号标 bad，不暂停整池
-ACCT_BAD_RE='Account ineligible: [^.]*|Eligibility check failed|VALIDATION_REQUIRED|Verify your account to continue|invalid_grant'
-# 许可 403、TOS 违规：标 bad 并暂停整池
-POOL_BAD_RE='valid license of this product|TOS_VIOLATION|violation of Terms of Service'
+# 账号自身不符合资格（无有效许可 #3501/SUBSCRIPTION_REQUIRED、地区、年龄、需验证、Token 失效）：只把该号标 bad，不暂停整池
+ACCT_BAD_RE='Account ineligible: [^.]*|Eligibility check failed|UNSUPPORTED_LOCATION|VALIDATION_REQUIRED|Verify your account to continue|invalid_grant|valid license of this product|SUBSCRIPTION_REQUIRED|#3501'
+# 真正的全池/连坐风控（TOS 违规）：标 bad 并暂停整池
+POOL_BAD_RE='TOS_VIOLATION|violation of Terms of Service'
 EXHAUST_RE='RESOURCE_EXHAUSTED|\(code 429\)|Individual quota|quota (has been )?(reached|exceeded|exhausted)|exceeded your (current )?quota|(reached|exceeded) your (usage )?limit|weekly quota|spend cap|prepaid balance'
 # 429 只认错误级别行或明确的推理额度报错；后台 ACL / 遥测接口不算推理额度耗尽
 EXHAUST_LINE_RE='^E[0-9]{4}|errorreport\.go|session\.go|Third-party quota reached|Individual quota reached|weekly quota|spend cap|prepaid balance'
@@ -643,7 +643,15 @@ _try_pick_one() {
 				[ "${AGYX_QUIET:-0}" = 1 ] || say "$a 曾标记额度用尽，现自动刷新复查"
 				if [ "${AGYX_QUIET:-0}" = 1 ]; then cmd_usage "$a" >/dev/null 2>&1; else cmd_usage "$a" >&2; fi
 				[ -f "$ROOT/PAUSED" ] && return 2
-				usable "$a" "$model" || { [ "${AGYX_QUIET:-0}" = 1 ] || say "$a 额度仍不足，换下一个"; return 1; }
+				if ! usable "$a" "$model"; then
+					if [ "${AGYX_QUIET:-0}" != 1 ]; then
+						case "$(status_of "$a")" in
+							bad:*) say "$a 已隔离（$(status_of "$a")），换下一个" ;;
+							*) say "$a 额度仍不足，换下一个" ;;
+						esac
+					fi
+					return 1
+				fi
 				return 0
 				;;
 			*) return 1 ;;
@@ -660,7 +668,15 @@ _try_pick_one() {
 				cmd_usage "$a" >/dev/null 2>&1
 			fi
 			[ -f "$ROOT/PAUSED" ] && return 2
-			usable "$a" "$model" || { [ "${AGYX_QUIET:-0}" = 1 ] || say "$a 额度不足，换下一个"; return 1; }
+			if ! usable "$a" "$model"; then
+				if [ "${AGYX_QUIET:-0}" != 1 ]; then
+					case "$(status_of "$a")" in
+						bad:*) say "$a 已隔离（$(status_of "$a")），换下一个" ;;
+						*) say "$a 额度不足，换下一个" ;;
+					esac
+				fi
+				return 1
+			fi
 		fi
 	fi
 	return 0
@@ -913,38 +929,183 @@ check_paused() { [ -f "$ROOT/PAUSED" ] && die "账号池已暂停：$(cat "$ROOT
 
 pause_pool() { echo "$(now) $*" > "$ROOT/PAUSED"; say "已暂停整个账号池：$*"; }
 
-# 启动 agy 前记录已有日志路径；运行后只看本次新建的 cli-*.log，绝不扫并发或历史日志
+# 启动 agy 前记录运行起始时间戳及已有日志文件的初始字节偏移（offset）；
+# 退出尾扫仅扫描本次运行起始偏移之后新增的字节（若截断/轮转则从 0 扫新文件），彻底避免扫入历史长日志旧报错。
 snapshot_log_files() {
-	local a="$1" before_list="$2" d
+	local a="$1" snap_file="$2" d
 	d="$(acct_home "$a")/.gemini/antigravity-cli/log"
-	if [ -d "$d" ]; then
-		find "$d" -maxdepth 1 -type f -name 'cli-*.log' -print 2>/dev/null | LC_ALL=C sort > "$before_list"
-	else
-		: > "$before_list"
-	fi
+	python3 -I - "$d" "$snap_file" <<'PY'
+import sys, time
+from pathlib import Path
+
+log_dir = Path(sys.argv[1])
+snap_file = Path(sys.argv[2])
+lines = [f"START_TS\t{time.time():.6f}"]
+if log_dir.is_dir():
+    for p in sorted(log_dir.glob("cli-*.log"), key=lambda x: x.name):
+        try:
+            if not p.is_file():
+                continue
+            st = p.stat()
+            lines.append(f"{p}\t{st.st_size}\t{st.st_mtime:.6f}")
+        except OSError:
+            continue
+snap_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
 }
 
+SCAN_RESULT="ok"
+SCAN_REASON=""
+
 scan_logs() {
-	local a="$1" before_list="$2" model="${3:-}" d f hit group
+	local a="$1" snap_file="$2" model="${3:-}" d cur_status out kind fpath hit group reason
+	SCAN_RESULT="ok"
+	SCAN_REASON=""
 	d="$(acct_home "$a")/.gemini/antigravity-cli/log"
-	[ -d "$d" ] && [ -f "$before_list" ] || return 0
-	while IFS= read -r f; do
-		[ -n "$f" ] || continue
-		grep -Fqx -- "$f" "$before_list" && continue
-		hit=$(grep -hoE "$POOL_BAD_RE" "$f" | head -1)
-		if [ -n "$hit" ]; then
+	[ -d "$d" ] && [ -f "$snap_file" ] || return 0
+	cur_status=$(status_of "$a")
+	out=$(python3 -I - "$d" "$snap_file" "$cur_status" "$ROOT/RESUMED_AT" \
+		"$POOL_BAD_RE" "$ACCT_BAD_RE" "$EXHAUST_LINE_RE" "$EXHAUST_IGNORE_RE" "$EXHAUST_RE" <<'PY'
+import re, sys
+from pathlib import Path
+
+log_dir = Path(sys.argv[1])
+snap_file = Path(sys.argv[2])
+cur_status = sys.argv[3]
+resumed_file = Path(sys.argv[4])
+pool_re = re.compile(sys.argv[5])
+acct_re = re.compile(sys.argv[6])
+exh_line_re = re.compile(sys.argv[7], re.IGNORECASE)
+exh_ign_re = re.compile(sys.argv[8], re.IGNORECASE)
+exh_re = re.compile(sys.argv[9], re.IGNORECASE)
+
+already_bad = cur_status.startswith("bad:")
+
+start_ts = 0.0
+snap_map: dict[str, int] = {}
+try:
+    for ln in snap_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+        parts = ln.split("\t")
+        if len(parts) >= 2 and parts[0] == "START_TS":
+            try:
+                start_ts = float(parts[1])
+            except ValueError:
+                pass
+        elif len(parts) >= 2:
+            try:
+                snap_map[parts[0]] = int(parts[1])
+            except ValueError:
+                pass
+except OSError:
+    sys.exit(0)
+
+resumed_at = None
+if resumed_file.is_file():
+    try:
+        resumed_at = float(resumed_file.read_text(encoding="utf-8", errors="ignore").strip())
+    except ValueError:
+        resumed_at = None
+
+pre_resume = resumed_at is not None and start_ts > 0.0 and start_ts < resumed_at
+
+# 退出时已被标 bad 的账号直接跳过全池熔断与状态覆盖
+if already_bad:
+    print("ALREADY_BAD\t\t")
+    sys.exit(0)
+
+first_pool = None
+first_acct = None
+first_exhaust = None
+stale_pool_skipped = False
+
+for p in sorted(log_dir.glob("cli-*.log"), key=lambda x: x.name):
+    try:
+        if not p.is_file():
+            continue
+        st = p.stat()
+    except OSError:
+        continue
+
+    if pre_resume and st.st_mtime <= resumed_at:
+        continue
+
+    key = str(p)
+    if key in snap_map:
+        init_size = snap_map[key]
+        if st.st_size == init_size:
+            continue
+        offset = init_size if st.st_size > init_size else 0
+    else:
+        if start_ts > 0.0 and st.st_mtime < start_ts - 0.1:
+            continue
+        offset = 0
+
+    try:
+        with p.open("rb") as fh:
+            if offset > 0:
+                fh.seek(offset)
+            raw = fh.read()
+    except OSError:
+        continue
+
+    if not raw:
+        continue
+    text = raw.decode("utf-8", errors="ignore")
+
+    if first_pool is None:
+        m = pool_re.search(text)
+        if m:
+            if pre_resume:
+                stale_pool_skipped = True
+            else:
+                first_pool = (key, m.group(0))
+                break
+
+    if first_acct is None:
+        for line in text.splitlines():
+            if acct_re.search(line):
+                first_acct = (key, line)
+                break
+
+    if first_exhaust is None:
+        for line in text.splitlines():
+            if exh_line_re.search(line) and not exh_ign_re.search(line) and exh_re.search(line):
+                first_exhaust = (key, line)
+                break
+
+def sanitize(s: str) -> str:
+    return s.replace("\t", " ").replace("\r", " ").replace("\n", " ").strip()
+
+if first_pool is not None:
+    print(f"POOL_BAD\t{sanitize(first_pool[0])}\t{sanitize(first_pool[1])}")
+elif first_acct is not None:
+    print(f"ACCT_BAD\t{sanitize(first_acct[0])}\t{sanitize(first_acct[1])}")
+elif first_exhaust is not None:
+    print(f"EXHAUST\t{sanitize(first_exhaust[0])}\t{sanitize(first_exhaust[1])}")
+elif stale_pool_skipped:
+    print("STALE_POOL_SKIPPED\t\t")
+else:
+    print("OK\t\t")
+PY
+	) || return 0
+	IFS=$'\t' read -r kind fpath hit <<< "$out"
+	case "$kind" in
+		POOL_BAD)
 			echo "bad:$hit:$(now)" > "$ACC/$a/status"
-			pause_pool "$a 出现「$hit」（日志 $f）"
+			pause_pool "$a 出现「$hit」（日志 $fpath）"
+			SCAN_RESULT="pool_bad"
+			SCAN_REASON="$hit"
 			return 1
-		fi
-		hit=$(grep -hE "$ACCT_BAD_RE" "$f" | head -1)
-		if [ -n "$hit" ]; then
-			echo "bad:$(reason_of "$hit"):$(now)" > "$ACC/$a/status"
-			say "$a 不符合资格（$(reason_of "$hit")），已标为不可用，auto 会跳过它；其他号不受影响"
+			;;
+		ACCT_BAD)
+			reason=$(reason_of "$hit")
+			echo "bad:$reason:$(now)" > "$ACC/$a/status"
+			say "$a 不符合资格（$reason），已标为不可用，auto 会跳过它；其他号不受影响"
+			SCAN_RESULT="acct_bad"
+			SCAN_REASON="$reason"
 			return 1
-		fi
-		hit=$(grep -ihE "$EXHAUST_LINE_RE" "$f" 2>/dev/null | grep -ivE "$EXHAUST_IGNORE_RE" | grep -ihE "$EXHAUST_RE" | head -1)
-		if [ -n "$hit" ]; then
+			;;
+		EXHAUST)
 			group=all
 			if printf '%s\n' "$hit" | grep -qi 'Third-party quota reached'; then
 				group=claude
@@ -954,8 +1115,13 @@ scan_logs() {
 			echo "exhausted:$group:$(now)" > "$ACC/$a/status"
 			date +%s > "$ACC/$a/last_429.$group"
 			say "$a 的 $group 组额度用尽，已进入 ${COOLDOWN_MIN}m 冷却；其他模型组不受影响"
-		fi
-	done < <(find "$d" -maxdepth 1 -type f -name 'cli-*.log' -print 2>/dev/null | LC_ALL=C sort)
+			SCAN_RESULT="exhausted"
+			SCAN_REASON="$group"
+			;;
+		STALE_POOL_SKIPPED)
+			say "检测到 $a 进程早于最近一次 agx resume 启动，忽略过期日志中的全池风控，不写入 PAUSED"
+			;;
+	esac
 	return 0
 }
 
@@ -963,7 +1129,8 @@ reason_of() {
 	case "$1" in
 		*invalid_grant*) echo token失效 ;;
 		*VALIDATION_REQUIRED*|*Verify\ your\ account*) echo 需账号验证 ;;
-		*location*) echo 地区不支持 ;;
+		*valid\ license*|*SUBSCRIPTION_REQUIRED*|*#3501*) echo 无有效许可 ;;
+		*UNSUPPORTED_LOCATION*|*location*) echo 地区不支持 ;;
 		*18\ years*|*age*) echo 年龄未验证 ;;
 		*) echo 资格检查失败 ;;
 	esac
@@ -1182,7 +1349,7 @@ cmd_usage() {
 			printf '%s\n' "$out" | grep $'\t' > "$ACC/$a/usage.tsv"
 			local cur_st; cur_st=$(status_of "$a")
 			case "$cur_st" in
-				bad:需账号验证*|bad:资格检查失败*|bad:token失效*)
+				bad:需账号验证*|bad:资格检查失败*|bad:token失效*|bad:无有效许可*)
 					echo ok > "$ACC/$a/status"
 					say "$a 刷新额度成功，状态已从 $cur_st 自动恢复为 ok"
 					;;
@@ -1363,7 +1530,7 @@ take_slot() { # 占一个该账号的并发位，fd 9 持有到进程结束；PE
 }
 
 cmd_run() {
-	local acct="auto" safe=0 model="" prefer_plan="${AGYX_PREFER_PLAN:-}" resume_cid="" has_skip_perm=0 args=()
+	local acct="auto" safe=0 model="" prefer_plan="${AGYX_PREFER_PLAN:-}" resume_cid="" has_skip_perm=0 is_prompt_mode=0 args=()
 	while [ $# -gt 0 ]; do
 		case "$1" in
 			-a|--account)
@@ -1378,6 +1545,12 @@ cmd_run() {
 			--conversation=*|--resume=*) resume_cid="${1#*=}"; args+=("$1"); shift ;;
 			--model) model="${2:-}"; [ $# -ge 2 ] && args+=("$1" "$2") || args+=("$1"); shift $(($# >= 2 ? 2 : 1)) ;;
 			--model=*) model="${1#*=}"; args+=("$1"); shift ;;
+			-p|--prompt)
+				is_prompt_mode=1
+				[ $# -ge 2 ] && { args+=("$1" "$2"); shift 2; } || { args+=("$1"); shift; } ;;
+			-p=*|--prompt=*)
+				is_prompt_mode=1; args+=("$1"); shift ;;
+			--) args+=("$@"); break ;;
 			*) args+=("$1"); shift ;;
 		esac
 	done
@@ -1387,61 +1560,132 @@ cmd_run() {
 		esac
 	fi
 	check_paused
+	local auto_mode=0
 	if [ "$acct" = "?" ]; then
 		acct=$(menu_pick "$model") || exit 130
 		[ "${AGYX_QUIET:-0}" = 1 ] || say "使用账号 $acct"
 	elif [ "$acct" = auto ]; then
-		if [ -n "$resume_cid" ] && [ "${AGYX_SHARE_STATE:-0}" != 1 ]; then
-			local owner=""
-			owner=$(find_conv_owner "$resume_cid")
-			if [ -n "$owner" ]; then
-				if usable "$owner" "$model"; then
-					acct="$owner"
-				else
-					local excl="${AGYX_EXCLUDE_ACCOUNTS:+${AGYX_EXCLUDE_ACCOUNTS},}${owner}" dst=""
-					if dst=$(AGYX_EXCLUDE_ACCOUNTS="$excl" AGYX_PREFER_PLAN="$prefer_plan" cmd_pick "$model"); then
-						[ "${AGYX_QUIET:-0}" = 1 ] || say "原属账号 $owner 不可用，自动移交会话 $resume_cid 到 $dst"
-						cmd_handoff "$resume_cid" "$dst" --from "$owner" --no-run >/dev/null && acct="$dst"
+		auto_mode=1
+	fi
+
+	local max_retries="${AGYX_AUTO_RETRY_MAX:-5}"
+	[[ "$max_retries" =~ ^[0-9]+$ ]] || max_retries=5
+	local prompt_retry_sec="${AGYX_PROMPT_RETRY_SEC:-120}"
+	local startup_retry_sec="${AGYX_STARTUP_RETRY_SEC:-30}"
+	local attempt=0 prev_acct="" excl_accts="${AGYX_EXCLUDE_ACCOUNTS:-}" tried_accts=""
+
+	while :; do
+		if [ "$auto_mode" -eq 1 ]; then
+			if [ "$attempt" -eq 0 ]; then
+				if [ -n "$resume_cid" ] && [ "${AGYX_SHARE_STATE:-0}" != 1 ]; then
+					local owner=""
+					owner=$(find_conv_owner "$resume_cid")
+					if [ -n "$owner" ]; then
+						if usable "$owner" "$model"; then
+							acct="$owner"
+						else
+							local excl="${excl_accts:+${excl_accts},}${owner}" dst=""
+							if dst=$(AGYX_EXCLUDE_ACCOUNTS="$excl" AGYX_PREFER_PLAN="$prefer_plan" cmd_pick "$model"); then
+								[ "${AGYX_QUIET:-0}" = 1 ] || say "原属账号 $owner 不可用，自动移交会话 $resume_cid 到 $dst"
+								cmd_handoff "$resume_cid" "$dst" --from "$owner" --no-run >/dev/null && acct="$dst"
+							fi
+						fi
 					fi
 				fi
+				if [ "$acct" = auto ]; then
+					acct=$(AGYX_EXCLUDE_ACCOUNTS="$excl_accts" AGYX_PREFER_PLAN="$prefer_plan" cmd_pick "$model") || \
+						die "没有可用的账号（都标了 bad / exhausted 或额度用尽），agyx ls 查看"
+				fi
+				[ "${AGYX_QUIET:-0}" = 1 ] || say "使用账号 $acct"
+			else
+				acct=$(AGYX_EXCLUDE_ACCOUNTS="$excl_accts" AGYX_PREFER_PLAN="$prefer_plan" cmd_pick "$model") || {
+					check_paused
+					die "账号 $prev_acct 已隔离，且没有其他可用账号可切换（已尝试：$tried_accts），agyx ls 查看"
+				}
+				if [ -n "$resume_cid" ] && [ "${AGYX_SHARE_STATE:-0}" != 1 ] && \
+					[ -f "$ACC/$prev_acct/home/.gemini/antigravity-cli/conversations/$resume_cid.db" ]; then
+					cmd_handoff "$resume_cid" "$acct" --from "$prev_acct" --no-run >/dev/null || true
+				fi
+				say "账号 $prev_acct 不可用（$SCAN_REASON），已隔离并自动切换到 $acct（重试 ${attempt}/${max_retries}）"
 			fi
 		fi
-		if [ "$acct" = auto ]; then
-			acct=$(AGYX_PREFER_PLAN="$prefer_plan" cmd_pick "$model") || die "没有可用的账号（都标了 bad / exhausted 或额度用尽），agyx ls 查看"
+
+		[ -f "$(token_of "$ACC/$acct/home")" ] || die "没有账号 $acct（agyx ls 查看）"
+		if ! usable "$acct" "$model"; then
+			local rem
+			if rem=$(cooldown_left "$acct" "$model"); then
+				say "注意：$acct 仍在 429 冷却中（剩余 ${rem}m），仍按指定使用"
+			else
+				case "$(status_of "$acct")" in ok) say "注意：$acct 的${model:+ $model 所在组}额度已用尽或低于 ${AGYX_MIN_PCT:-2}%，仍按指定使用" ;;
+					*) say "注意：$acct 当前状态 $(status_of "$acct")，仍按指定使用" ;; esac
+			fi
 		fi
-		[ "${AGYX_QUIET:-0}" = 1 ] || say "使用账号 $acct"
-	fi
-	[ -f "$(token_of "$ACC/$acct/home")" ] || die "没有账号 $acct（agyx ls 查看）"
-	if ! usable "$acct" "$model"; then
-		local rem
-		if rem=$(cooldown_left "$acct" "$model"); then
-			say "注意：$acct 仍在 429 冷却中（剩余 ${rem}m），仍按指定使用"
-		else
-			case "$(status_of "$acct")" in ok) say "注意：$acct 的${model:+ $model 所在组}额度已用尽或低于 ${AGYX_MIN_PCT:-2}%，仍按指定使用" ;;
-				*) say "注意：$acct 当前状态 $(status_of "$acct")，仍按指定使用" ;; esac
+		local h; h=$(acct_home "$acct"); sync_home "$h"; ensure_trusted_cwd "$h"
+		local sub="${args[0]:-}" extra=()
+		local -a run_args=()
+		if [ ${#args[@]} -gt 0 ]; then
+			run_args=("${args[@]}")
 		fi
-	fi
-	local h; h=$(acct_home "$acct"); sync_home "$h"; ensure_trusted_cwd "$h"
-	local sub="${args[0]:-}" extra=()
-	case "$sub" in
-		acp) extra=(--gemini-dir "$h/.gemini" --app-data-dir antigravity-cli); [ $safe = 1 ] || [ $has_skip_perm = 1 ] || extra+=(--dangerously-skip-permissions)
-			args=(acp ${extra[@]+"${extra[@]}"} ${args[1]+"${args[@]:1}"}) ;;
-		agent|agents|changelog|help|install|mcp|mic-serve|models|plugin|plugins|remote-control|update) ;;
-		*) [ $safe = 1 ] || [ $has_skip_perm = 1 ] || args=(--dangerously-skip-permissions ${args[@]+"${args[@]}"}) ;;
-	esac
-	local agy_bin; agy_bin=$(agy_for_account "$acct") || die "账号 $acct 的专用 agy 准备失败"
-	# 只有真正跑会话的调用占并发位；models、agent 这类查询子命令不占，避免被正在跑的会话卡住
-	case "$sub" in
-		agent|agents|changelog|help|install|mcp|models|plugin|plugins) ;;
-		*) take_slot "$acct"; date +%s > "$ACC/$acct/last_used" ;;
-	esac
-	local before_list; before_list=$(mktemp)
-	snapshot_log_files "$acct" "$before_list"
-	run_in "$h" "$agy_bin" ${args[@]+"${args[@]}"}
-	local rc=$?
-	scan_logs "$acct" "$before_list" "$model" || rc=$((rc ? rc : 1))
-	rm -f "$before_list"
-	return $rc
+		case "$sub" in
+			acp) extra=(--gemini-dir "$h/.gemini" --app-data-dir antigravity-cli); [ $safe = 1 ] || [ $has_skip_perm = 1 ] || extra+=(--dangerously-skip-permissions)
+				run_args=(acp ${extra[@]+"${extra[@]}"} ${args[1]+"${args[@]:1}"}) ;;
+			agent|agents|changelog|help|install|mcp|mic-serve|models|plugin|plugins|remote-control|update) ;;
+			*) [ $safe = 1 ] || [ $has_skip_perm = 1 ] || run_args=(--dangerously-skip-permissions ${args[@]+"${args[@]}"}) ;;
+		esac
+		local agy_bin; agy_bin=$(agy_for_account "$acct") || die "账号 $acct 的专用 agy 准备失败"
+		# 只有真正跑会话的调用占并发位；models、agent 这类查询子命令不占，避免被正在跑的会话卡住
+		case "$sub" in
+			agent|agents|changelog|help|install|mcp|models|plugin|plugins) ;;
+			*) take_slot "$acct"; date +%s > "$ACC/$acct/last_used" ;;
+		esac
+		local before_list run_t0; before_list=$(mktemp)
+		run_t0=$(date +%s)
+		snapshot_log_files "$acct" "$before_list"
+		run_in "$h" "$agy_bin" ${run_args[@]+"${run_args[@]}"}
+		local rc=$?
+		exec 9>&- || true
+		scan_logs "$acct" "$before_list" "$model" || true
+		rm -f "$before_list"
+		local elapsed=$(( $(date +%s) - run_t0 ))
+
+		if [ "$SCAN_RESULT" = "pool_bad" ]; then
+			rc=$((rc ? rc : 1))
+			return $rc
+		fi
+		if [ "$SCAN_RESULT" = "acct_bad" ]; then
+			if [ "$auto_mode" -eq 0 ]; then
+				say "显式指定的账号 $acct 不可用（$SCAN_REASON），已标为 bad；未自动切号，请改用 -a auto 或指定其他账号"
+				rc=$((rc ? rc : 1))
+				return $rc
+			fi
+			local can_retry=0
+			if [ "$is_prompt_mode" -eq 1 ]; then
+				if [ "$rc" -ne 0 ] || { [ "$prompt_retry_sec" -gt 0 ] && [ "$elapsed" -le "$prompt_retry_sec" ]; }; then
+					can_retry=1
+				fi
+			else
+				if [ "$startup_retry_sec" -gt 0 ] && [ "$rc" -ne 0 ] && [ "$elapsed" -le "$startup_retry_sec" ]; then
+					can_retry=1
+				fi
+			fi
+			if [ "$can_retry" -eq 0 ]; then
+				say "账号 $acct 会话结束时检测到不可用（$SCAN_REASON），已隔离；交互/长会话不自动重跑，下次将自动避开该号"
+				rc=$((rc ? rc : 1))
+				return $rc
+			fi
+			tried_accts="${tried_accts:+$tried_accts, }$acct"
+			excl_accts="${excl_accts:+$excl_accts,}$acct"
+			if [ "$attempt" -ge "$max_retries" ]; then
+				say "账号 $acct 已隔离（$SCAN_REASON）；已达自动切号重试上限（${max_retries} 次，已尝试：$tried_accts），请运行 agx ls 检查号池"
+				rc=$((rc ? rc : 1))
+				return $rc
+			fi
+			prev_acct="$acct"
+			attempt=$((attempt + 1))
+			continue
+		fi
+		return $rc
+	done
 }
 
 # ---------- 跨账号无损续接会话（handoff） ----------
@@ -1866,7 +2110,7 @@ case "${1:-}" in
 	handoff|migrate) shift; cmd_handoff "$@" ;;
 	select|menu|ui|tui) shift; cmd_run -a "?" "$@" ;;
 	pause) shift; pause_pool "${*:-手动暂停}" ;;
-	resume) rm -f "$ROOT/PAUSED"; say "已恢复。标成 bad 的号不会自动恢复，确认后 echo ok > $ACC/<名字>/status" ;;
+	resume) rm -f "$ROOT/PAUSED"; python3 -I -c 'import sys, time; open(sys.argv[1], "w").write(f"{time.time():.6f}\n")' "$ROOT/RESUMED_AT" 2>/dev/null || date +%s > "$ROOT/RESUMED_AT"; say "已恢复。标成 bad 的号不会自动恢复，确认后 echo ok > $ACC/<名字>/status" ;;
 	env) shift; [ -n "${1:-}" ] || die "用法：agyx env <名字>"; acct_env "$1" ;;
 	-h|--help|--agyx-help) awk 'NR==1{next} /^set -u/{exit} {sub(/^# ?/,""); print}' "$0" ;;
 	*) cmd_run "$@" ;;
