@@ -875,6 +875,437 @@ exit 1
         self.assertNotEqual(r_fresh.returncode, 0)
         self.assertTrue((self.pool / "PAUSED").is_file())
 
+    def test_prefer_plan_single_value_and_empty_compat(self) -> None:
+        future = "2099-01-01T00:00:00Z"
+        make_account(
+            self.pool,
+            "u1",
+            plan="Google AI Ultra",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+            last_used=100,
+        )
+        make_account(
+            self.pool,
+            "p1",
+            plan="Google AI Pro",
+            usage_rows=[("Gemini Models", "Five Hour", "80%", future)],
+            last_used=200,
+        )
+        make_account(
+            self.pool,
+            "f1",
+            plan="Antigravity Starter Quota",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+            last_used=50,
+        )
+
+        # Single value via env and CLI: Pro (tier 0) beats Ultra & Free (tier 1)
+        r_env = self.run_agx(["pick", "gemini-4-neon-high"], {"AGYX_PREFER_PLAN": "pro"})
+        self.assertEqual(r_env.returncode, 0, r_env.stderr)
+        self.assertEqual(r_env.stdout.strip(), "p1")
+
+        r_cli = self.run_agx(["pick", "--prefer-plan", "pro", "gemini-4-neon-high"])
+        self.assertEqual(r_cli.returncode, 0, r_cli.stderr)
+        self.assertEqual(r_cli.stdout.strip(), "p1")
+
+        # Empty / none / auto / --prefer-plan "" -> no preference (weighted spread picks Ultra)
+        for args, extra in (
+            (["pick", "gemini-4-neon-high"], {"AGYX_PREFER_PLAN": ""}),
+            (["pick", "--prefer-plan", "", "gemini-4-neon-high"], {"AGYX_PREFER_PLAN": "pro"}),
+            (["pick", "--prefer-plan", "none", "gemini-4-neon-high"], {"AGYX_PREFER_PLAN": "pro"}),
+            (["pick", "--prefer-plan", "auto", "gemini-4-neon-high"], {"AGYX_PREFER_PLAN": "pro"}),
+        ):
+            r = self.run_agx(args, extra)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.strip(), "u1", f"failed for args={args} extra={extra}")
+
+        # Default behavior (no exclude-plan, AGYX_ALLOW_FREE unset or 1) still allows Free fallback
+        r_free = self.run_agx(
+            ["pick", "gemini-4-neon-high"],
+            {"AGYX_EXCLUDE_ACCOUNTS": "u1,p1"},
+        )
+        self.assertEqual(r_free.returncode, 0, r_free.stderr)
+        self.assertEqual(r_free.stdout.strip(), "f1")
+
+        r_free_1 = self.run_agx(
+            ["pick", "gemini-4-neon-high"],
+            {"AGYX_EXCLUDE_ACCOUNTS": "u1,p1", "AGYX_ALLOW_FREE": "1"},
+        )
+        self.assertEqual(r_free_1.returncode, 0, r_free_1.stderr)
+        self.assertEqual(r_free_1.stdout.strip(), "f1")
+
+    def test_tiered_prefer_plan_strict_order_and_explain(self) -> None:
+        future = "2099-01-01T00:00:00Z"
+        # Ultra at 4% remaining (avail = 20 * 0.04 = 0.8 < Pro 100% avail = 1.0), still > min_pct 2%
+        make_account(
+            self.pool,
+            "u_low",
+            plan="Google AI Ultra",
+            usage_rows=[("Gemini Models", "Five Hour", "4%", future)],
+            last_used=500,
+        )
+        make_account(
+            self.pool,
+            "p_full",
+            plan="Google AI Pro",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+            last_used=10,
+        )
+        make_account(
+            self.pool,
+            "f_full",
+            plan="Google AI Free",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+            last_used=1,
+        )
+        (self.pool / "order").write_text("f_full\np_full\nu_low\n", encoding="utf-8")
+
+        # Without prefer-plan, p_full (avail 1.0) beats u_low (avail 0.8)
+        r_nopref = self.run_agx(["pick", "gemini-4-neon-high"])
+        self.assertEqual(r_nopref.returncode, 0, r_nopref.stderr)
+        self.assertEqual(r_nopref.stdout.strip(), "p_full")
+
+        # With --prefer-plan ultra,pro, u_low (tier 0) strictly beats p_full (tier 1) even at 4% vs 100%
+        r_tier = self.run_agx(["pick", "--prefer-plan", "ultra,pro", "--explain", "gemini-4-neon-high"])
+        self.assertEqual(r_tier.returncode, 0, r_tier.stderr)
+        self.assertEqual(r_tier.stdout.strip(), "u_low")
+        self.assertIn("prefer=[T0:ultra > T1:pro]", r_tier.stderr)
+        self.assertIn("TIER", r_tier.stderr)
+        self.assertIn("tier=0(ultra)", r_tier.stderr)
+        self.assertIn("tier=1(pro)", r_tier.stderr)
+        self.assertIn("tier=2(other)", r_tier.stderr)
+
+        # Whitespace, uppercase, and duplicate entries in CSV are normalized while preserving order
+        r_norm = self.run_agx(
+            ["pick", "--explain", "gemini-4-neon-high"],
+            {"AGYX_PREFER_PLAN": " ULTRA , Pro , ultra , "},
+        )
+        self.assertEqual(r_norm.returncode, 0, r_norm.stderr)
+        self.assertEqual(r_norm.stdout.strip(), "u_low")
+        self.assertIn("prefer=[T0:ultra > T1:pro]", r_norm.stderr)
+
+        # strategy=order also respects strict multi-tier preference over order file
+        r_ord = self.run_agx(
+            ["pick", "--prefer-plan", "ultra,pro", "gemini-4-neon-high"],
+            {"AGYX_PICK_STRATEGY": "order"},
+        )
+        self.assertEqual(r_ord.returncode, 0, r_ord.stderr)
+        self.assertEqual(r_ord.stdout.strip(), "u_low")
+
+        # --help and pick --help document multi-tier prefer-plan and exclude-plan
+        r_help = self.run_agx(["--help"])
+        self.assertEqual(r_help.returncode, 0)
+        self.assertIn("--exclude-plan", r_help.stdout)
+        self.assertIn("AGYX_ALLOW_FREE", r_help.stdout)
+
+        r_phelp = self.run_agx(["pick", "--help"])
+        self.assertEqual(r_phelp.returncode, 0)
+        self.assertIn("--prefer-plan", r_phelp.stdout)
+        self.assertIn("--exclude-plan", r_phelp.stdout)
+        self.assertIn("--allow-free", r_phelp.stdout)
+
+    def test_tiered_prefer_plan_intra_tier_spread_and_lru(self) -> None:
+        future = "2099-01-01T00:00:00Z"
+        u1 = make_account(
+            self.pool,
+            "u1",
+            plan="Google AI Ultra",
+            usage_rows=[("Gemini Models", "Five Hour", "40%", future)],
+            last_used=100,
+        )
+        u2 = make_account(
+            self.pool,
+            "u2",
+            plan="Google AI Ultra",
+            usage_rows=[("Gemini Models", "Five Hour", "80%", future)],
+            last_used=200,
+        )
+        make_account(
+            self.pool,
+            "p1",
+            plan="Google AI Pro",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+            last_used=1,
+        )
+
+        # Higher remaining quota within Ultra tier wins (u2 80% > u1 40%), never leaks to p1 (100%)
+        r1 = self.run_agx(["pick", "--prefer-plan", "ultra,pro", "gemini-4-neon-high"])
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertEqual(r1.stdout.strip(), "u2")
+
+        # When u2 is in 429 cooldown, stays in Ultra tier and picks u1 (40%), still never leaks to p1 (100%)
+        (u2 / "last_429.gemini").write_text(f"{int(time.time())}\n", encoding="utf-8")
+        r2 = self.run_agx(["pick", "--prefer-plan", "ultra,pro", "gemini-4-neon-high"])
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(r2.stdout.strip(), "u1")
+        (u2 / "last_429.gemini").unlink()
+
+        # Within relative 5% quota bucket (40% vs 41%), LRU rotates strictly between u1 and u2
+        (u2 / "usage.tsv").write_text(f"Gemini Models\tFive Hour\t41%\t{future}\n", encoding="utf-8")
+        r3 = self.run_agx(["pick", "--prefer-plan", "ultra,pro", "gemini-4-neon-high"])
+        self.assertEqual(r3.stdout.strip(), "u1")
+        (u1 / "last_used").write_text("300\n", encoding="utf-8")
+        r4 = self.run_agx(["pick", "--prefer-plan", "ultra,pro", "gemini-4-neon-high"])
+        self.assertEqual(r4.stdout.strip(), "u2")
+
+    def test_tiered_prefer_plan_fallback_to_pro_when_all_ultra_unavailable(self) -> None:
+        future = "2099-01-01T00:00:00Z"
+        u_cd = make_account(
+            self.pool,
+            "u_cd",
+            plan="Google AI Ultra",
+            usage_rows=[
+                ("Gemini Models", "Five Hour", "100%", future),
+                ("Claude and GPT models", "Five Hour", "100%", future),
+            ],
+        )
+        (u_cd / "last_429.gemini").write_text(f"{int(time.time())}\n", encoding="utf-8")
+        make_account(
+            self.pool,
+            "u_exh",
+            plan="Google AI Ultra",
+            usage_rows=[("Gemini Models", "Five Hour", "1%", future)],
+        )
+        make_account(
+            self.pool,
+            "u_bad",
+            plan="Google AI Ultra",
+            status="bad:无有效许可:2026-12-03T12:00:00+0800",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+        )
+        make_account(
+            self.pool,
+            "u_excl",
+            plan="Google AI Ultra",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+        )
+        make_account(
+            self.pool,
+            "p_low",
+            plan="Google AI Pro",
+            usage_rows=[("Gemini Models", "Five Hour", "40%", future)],
+            last_used=10,
+        )
+        make_account(
+            self.pool,
+            "p_high",
+            plan="Google AI Pro",
+            usage_rows=[("Gemini Models", "Five Hour", "90%", future)],
+            last_used=20,
+        )
+        make_account(
+            self.pool,
+            "f_free",
+            plan="Google AI Free",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+            last_used=1,
+        )
+
+        # All Ultra unavailable for Gemini -> falls back to best Pro (p_high)
+        r = self.run_agx(
+            ["pick", "--prefer-plan", "ultra,pro", "--exclude-plan", "free", "gemini-4-neon-high"],
+            {"AGYX_EXCLUDE_ACCOUNTS": "u_excl"},
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "p_high")
+
+        # Claude group on u_cd is NOT in cooldown -> Claude pick still selects Ultra u_cd
+        r_c = self.run_agx(
+            ["pick", "--prefer-plan", "ultra,pro", "--exclude-plan", "free", "claude-opus-5-5-high"],
+            {"AGYX_EXCLUDE_ACCOUNTS": "u_excl"},
+        )
+        self.assertEqual(r_c.returncode, 0, r_c.stderr)
+        self.assertEqual(r_c.stdout.strip(), "u_cd")
+
+    def test_exclude_plan_and_allow_free_never_fall_to_free(self) -> None:
+        future = "2099-01-01T00:00:00Z"
+        make_account(
+            self.pool,
+            "u_bad",
+            plan="Google AI Ultra",
+            status="bad:无有效许可:2026-12-03T12:00:00+0800",
+        )
+        p_exh = make_account(
+            self.pool,
+            "p_exh",
+            plan="Google AI Pro",
+            usage_rows=[("Gemini Models", "Five Hour", "1%", future)],
+        )
+        make_account(
+            self.pool,
+            "f_free",
+            plan="Antigravity Starter Quota",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+        )
+        make_account(
+            self.pool,
+            "u_unk",
+            plan="",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+        )
+
+        # 1. --exclude-plan free,unknown refuses to pick Free or Unknown and explains clearly
+        r1 = self.run_agx(
+            ["pick", "--prefer-plan", "ultra,pro", "--exclude-plan", "free,unknown", "--explain", "gemini-4-neon-high"]
+        )
+        self.assertNotEqual(r1.returncode, 0)
+        self.assertEqual(r1.stdout.strip(), "")
+        self.assertIn("excl-plan(free)", r1.stderr)
+        self.assertIn("excl-plan(unknown)", r1.stderr)
+        self.assertIn("无可用非 Free 账号", r1.stderr)
+
+        # 2. AGYX_ALLOW_FREE=0 (with unknown excluded) refuses to pick Free
+        r2 = self.run_agx(
+            ["pick", "--prefer-plan", "ultra,pro", "--exclude-plan", "unknown", "gemini-4-neon-high"],
+            {"AGYX_ALLOW_FREE": "0"},
+        )
+        self.assertNotEqual(r2.returncode, 0)
+        self.assertEqual(r2.stdout.strip(), "")
+        self.assertIn("无可用非 Free 账号", r2.stderr)
+
+        # 3. Only Free left + AGYX_ALLOW_FREE=0 -> fails cleanly without falling to Free
+        r3 = self.run_agx(
+            ["pick", "--prefer-plan", "ultra,pro", "gemini-4-neon-high"],
+            {"AGYX_ALLOW_FREE": "0", "AGYX_EXCLUDE_ACCOUNTS": "u_unk"},
+        )
+        self.assertNotEqual(r3.returncode, 0)
+        self.assertEqual(r3.stdout.strip(), "")
+        self.assertIn("free", r3.stderr)
+
+        # 4. --allow-free overrides AGYX_ALLOW_FREE=0 and env AGYX_EXCLUDE_PLANS=free,unknown (keeps unknown excluded)
+        r4 = self.run_agx(
+            ["pick", "--prefer-plan", "ultra,pro", "--allow-free", "gemini-4-neon-high"],
+            {"AGYX_ALLOW_FREE": "0", "AGYX_EXCLUDE_PLANS": "free,unknown"},
+        )
+        self.assertEqual(r4.returncode, 0, r4.stderr)
+        self.assertEqual(r4.stdout.strip(), "f_free")
+
+        # 5. CLI --exclude-plan overrides env AGYX_EXCLUDE_PLANS
+        r5 = self.run_agx(
+            ["pick", "--exclude-plan", "unknown", "gemini-4-neon-high"],
+            {"AGYX_EXCLUDE_PLANS": "free"},
+        )
+        self.assertEqual(r5.returncode, 0, r5.stderr)
+        self.assertEqual(r5.stdout.strip(), "f_free")
+
+        # 6. cmd_run (-a auto) and cmd_handoff also enforce --exclude-plan free / AGYX_ALLOW_FREE=0
+        r_run = self.run_agx(
+            ["-a", "auto", "--prefer-plan", "ultra,pro", "--exclude-plan", "free,unknown", "-p", "hi"]
+        )
+        self.assertNotEqual(r_run.returncode, 0)
+        self.assertIn("无可用非 Free 账号", r_run.stderr)
+
+        cid = "aaaaaaaa-1111-2222-3333-444444444444"
+        conv_db = p_exh / "home" / ".gemini" / "antigravity-cli" / "conversations" / f"{cid}.db"
+        conn = sqlite3.connect(str(conv_db))
+        conn.execute("CREATE TABLE t (x INT);")
+        conn.commit()
+        conn.close()
+        r_ho = self.run_agx(
+            ["handoff", cid, "--from", "p_exh", "--prefer-plan", "ultra,pro", "--exclude-plan", "free,unknown", "--no-run"]
+        )
+        self.assertNotEqual(r_ho.returncode, 0)
+        self.assertIn("无可用非 Free 账号", r_ho.stderr)
+
+    def test_cli_prefer_plan_overrides_config_env_without_mutating_file(self) -> None:
+        future = "2099-01-01T00:00:00Z"
+        make_account(
+            self.pool,
+            "u1",
+            plan="Google AI Ultra",
+            usage_rows=[("Gemini Models", "Five Hour", "60%", future)],
+        )
+        make_account(
+            self.pool,
+            "p1",
+            plan="Google AI Pro",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+        )
+        cfg_dir = self.real_home / ".config" / "agx"
+        cfg_dir.mkdir(parents=True)
+        cfg_file = cfg_dir / "config.env"
+        cfg_body = 'AGYX_PREFER_PLAN="pro"\n'
+        cfg_file.write_text(cfg_body, encoding="utf-8")
+        mtime_before = cfg_file.stat().st_mtime_ns
+
+        # Default reads AGYX_PREFER_PLAN="pro" from config.env -> picks Pro
+        r_def = self.run_agx(["pick", "gemini-4-neon-high"])
+        self.assertEqual(r_def.returncode, 0, r_def.stderr)
+        self.assertEqual(r_def.stdout.strip(), "p1")
+
+        # CLI --prefer-plan ultra,pro overrides config.env -> picks Ultra
+        r_cli = self.run_agx(["pick", "--prefer-plan", "ultra,pro", "gemini-4-neon-high"])
+        self.assertEqual(r_cli.returncode, 0, r_cli.stderr)
+        self.assertEqual(r_cli.stdout.strip(), "u1")
+
+        # CLI --prefer-plan "" overrides config.env to no preference -> picks Ultra
+        r_clr = self.run_agx(["pick", "--prefer-plan", "", "gemini-4-neon-high"])
+        self.assertEqual(r_clr.returncode, 0, r_clr.stderr)
+        self.assertEqual(r_clr.stdout.strip(), "u1")
+
+        # config.env remains completely untouched
+        self.assertEqual(cfg_file.read_text(encoding="utf-8"), cfg_body)
+        self.assertEqual(cfg_file.stat().st_mtime_ns, mtime_before)
+
+    def test_resolve_agy_and_mark_atomic_subcommands(self) -> None:
+        future = "2099-01-01T00:00:00Z"
+        acc = make_account(
+            self.pool,
+            "acct_atomic",
+            plan="Google AI Ultra",
+            usage_rows=[
+                ("Gemini Models", "Five Hour", "100%", future),
+                ("Claude and GPT models", "Five Hour", "100%", future),
+            ],
+        )
+
+        # 1. resolve-agy returns configured AGYX_AGY or custom AGYX_AGY_RESOLVER
+        r_res1 = self.run_agx(["resolve-agy", "acct_atomic"])
+        self.assertEqual(r_res1.returncode, 0, r_res1.stderr)
+        self.assertEqual(r_res1.stdout.strip(), str(self.fake_agy))
+
+        custom_resolver = self.tmp / "custom_resolver"
+        write_executable(
+            custom_resolver,
+            """#!/usr/bin/env bash
+printf '/opt/custom-agy/%s/agy\\n' "$1"
+""",
+        )
+        env_res = self.base_env({"AGYX_AGY_RESOLVER": str(custom_resolver)})
+        env_res.pop("AGYX_AGY", None)
+        r_res2 = subprocess.run(
+            ["bash", str(AGX_BIN), "resolve-agy", "acct_atomic"],
+            env=env_res,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(r_res2.returncode, 0, r_res2.stderr)
+        self.assertEqual(r_res2.stdout.strip(), "/opt/custom-agy/acct_atomic/agy")
+
+        # 2. mark 429 for claude model blocks claude group only; gemini still pickable
+        r_m429 = self.run_agx(["mark", "acct_atomic", "429", "claude-opus-5-5-high"])
+        self.assertEqual(r_m429.returncode, 0, r_m429.stderr)
+        self.assertTrue((acc / "status").read_text(encoding="utf-8").startswith("exhausted:claude:"))
+        self.assertTrue((acc / "last_429.claude").is_file())
+        self.assertEqual(self.run_agx(["pick", "gemini-4-neon-high"]).stdout.strip(), "acct_atomic")
+        self.assertNotEqual(self.run_agx(["pick", "claude-opus-5-5-high"]).returncode, 0)
+
+        # 3. mark bad sets bad:<reason> without pausing pool; mark ok restores ok
+        r_mbad = self.run_agx(["mark", "acct_atomic", "bad", "license_missing"])
+        self.assertEqual(r_mbad.returncode, 0, r_mbad.stderr)
+        self.assertTrue((acc / "status").read_text(encoding="utf-8").startswith("bad:license_missing:"))
+        self.assertFalse((self.pool / "PAUSED").exists())
+
+        r_mok = self.run_agx(["mark", "acct_atomic", "ok"])
+        self.assertEqual(r_mok.returncode, 0, r_mok.stderr)
+        self.assertEqual((acc / "status").read_text(encoding="utf-8").strip(), "ok")
+
+        # 4. Invalid account names rejected
+        self.assertNotEqual(self.run_agx(["resolve-agy", "../escape"]).returncode, 0)
+        self.assertNotEqual(self.run_agx(["mark", "../escape", "bad"]).returncode, 0)
+        self.assertNotEqual(self.run_agx(["mark", "no_such_acct", "429"]).returncode, 0)
+
 
 class AgxCompanionToolsTests(unittest.TestCase):
     def setUp(self) -> None:

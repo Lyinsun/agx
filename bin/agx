@@ -26,16 +26,23 @@
 #   agyx usage [名字|all]                       用官方 /usage 读额度（all 默认跳过 bad 号，间隔 20 秒；缺套餐缓存自动补采）
 #   agyx plan [名字|all]                        通过临时 statusLine 探测并缓存套餐类型（默认只探非 bad 账号，零 token 消耗）
 #   agyx models-sync [名字|all]                 缓存各账号的 agy models 可用模型目录（models.txt，零 token，选号时过滤不支持的号）
-#   agyx pick [--prefer-plan pro|ultra] [--explain] [模型]
-#                                               打印 auto 会选哪个号（默认按 Ultra/Pro 加权剩余额度 + 活跃会话 + LRU 轮转）
-#   agyx handoff <会话ID> [目标账号] [--from 源账号] [--no-run] [agy 参数…]
+#   agyx pick [--prefer-plan ultra,pro] [--exclude-plan free[,unknown]] [--allow-free] [--explain] [模型]
+#                                               打印 auto 会选哪个号（默认按 Ultra/Pro 加权剩余额度 + 活跃会话 + LRU 轮转；
+#                                               --prefer-plan 支持逗号分隔有序多档如 ultra,pro，严格按档位 0→1→… 降级，同档内仍按既有规则分流；
+#                                               --exclude-plan 排除指定套餐，或设 AGYX_ALLOW_FREE=0 禁止落到 Free，CLI 可用 --allow-free 覆写）
+#   agyx handoff <会话ID> [目标账号] [--from 源账号] [--prefer-plan ...] [--exclude-plan ...] [--no-run] [agy 参数…]
 #                                               将会话数据库与 brain 无损复制到下一个可用号并续跑
 #   AGYX_MIN_PCT（默认 2）：某组额度任一窗口剩余 ≤ 这个百分比且没到重置时间，就当作用尽
 #   AGYX_COOLDOWN_MIN（默认 15）：触发 429/额度耗尽后的短冷却分钟数，防 /usage 滞后复选；设 0 关闭
 #   AGYX_PICK_STRATEGY（默认 spread，可选 order）：spread 按 (套餐权重×剩余额度)/(1+活跃会话数) + LRU 轮转；order 按固定顺序
-#   AGYX_PREFER_PLAN：可选逗号分隔的优先套餐（如 pro / ultra）；不设时全池加权轮转（Ultra 权重 20、Pro 权重 1）
+#   AGYX_PREFER_PLAN：可选逗号分隔的有序优先套餐（如 pro 或 ultra,pro）；留空/none/auto 为无偏好全池加权轮转（Ultra 权重 20、Pro 权重 1）；CLI --prefer-plan 覆盖
+#   AGYX_EXCLUDE_PLANS：可选逗号分隔的排除套餐（如 free 或 free,unknown）；CLI --exclude-plan 覆盖
+#   AGYX_ALLOW_FREE：默认 1（允许 Free 兜底）；设 0 等价于排除 free（无非 Free 账号时报错不落 Free）；CLI --allow-free 可覆写
 #   agyx pause [原因] | resume                  整池暂停 / 恢复
 #   agyx env 名字                               打印该账号的环境变量（给别的脚本用）
+#   agyx resolve-agy [名字]                     打印该账号对应的 agy 可执行文件路径（只读）
+#   agyx mark 名字 <429|exhausted|bad|ok> [模型|组|原因]
+#                                               标记账号 429/耗尽冷却、隔离 bad 或恢复 ok（供外部调度器调用）
 #   AGYX_PROXY：默认 keep（沿用当前 shell 代理）；可设为 http://127.0.0.1:7890 等固定出口，或写入 ~/.config/agx/config.env
 # 选号规则（auto）：默认 spread 按 (套餐权重×剩余额度)/(1+活跃会话数) + LRU 动态轮转（设为 order 时按固定顺序用尽再换）；
 #   并发默认不限；要限时设 AGYX_PER_ACCOUNT=N，占满就等，不换号。
@@ -429,11 +436,19 @@ plan_short() {
 	esac
 }
 
-plan_matches() { # plan_matches <acct> <csv_prefs>
+plan_is_unknown() {
+	local low
+	low=$(lower "$(plan_of "$1")")
+	case "$low" in
+		*ultra*|*pro*|*plus*|*enterprise*|*team*|*business*|*free*|*standard*|*starter*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+plan_matches() { # plan_matches <acct> <csv_plans>
 	local a="$1" prefs="${2:-}" p s lp ls item li
 	[ -n "$prefs" ] || return 1
 	p=$(plan_of "$a")
-	[ -n "$p" ] || return 1
 	s=$(plan_short "$a")
 	lp=$(lower "$p"); ls=$(lower "$s")
 	local -a pitems=()
@@ -443,10 +458,68 @@ plan_matches() { # plan_matches <acct> <csv_prefs>
 		li="${li#"${li%%[![:space:]]*}"}"
 		li="${li%"${li##*[![:space:]]}"}"
 		[ -n "$li" ] || continue
+		if [ "$li" = "unknown" ] || [ "$li" = "-" ]; then
+			plan_is_unknown "$a" && return 0
+			continue
+		fi
+		[ -n "$p" ] || continue
 		[ "$ls" = "$li" ] && return 0
 		case "$lp" in *"$li"*) return 0 ;; esac
 	done
 	return 1
+}
+
+normalize_plan_csv() { # normalize_plan_csv <csv> [skip_auto]
+	local raw="${1:-}" skip_auto="${2:-0}" out="" item li
+	local -a items=()
+	IFS=',' read -r -a items <<< "$raw"
+	for item in ${items[@]+"${items[@]}"}; do
+		li=$(lower "$item")
+		li="${li#"${li%%[![:space:]]*}"}"
+		li="${li%"${li##*[![:space:]]}"}"
+		[ -n "$li" ] || continue
+		case "$li" in
+			none|off|0) continue ;;
+			auto) [ "$skip_auto" = 1 ] && continue ;;
+		esac
+		case ",$out," in
+			*",$li,"*) continue ;;
+		esac
+		out="${out:+${out},}${li}"
+	done
+	printf '%s' "$out"
+}
+
+remove_from_csv() { # remove_from_csv <csv> <item>
+	local csv="${1:-}" target out="" item
+	target=$(lower "${2:-}")
+	local -a items=()
+	IFS=',' read -r -a items <<< "$csv"
+	for item in ${items[@]+"${items[@]}"}; do
+		[ -n "$item" ] || continue
+		[ "$item" = "$target" ] && continue
+		out="${out:+${out},}${item}"
+	done
+	printf '%s' "$out"
+}
+
+is_falsy() {
+	case "$(lower "${1:-}")" in
+		0|false|no|off) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+finalize_exclude_plans() { # finalize_exclude_plans <excl_csv> <allow_free>
+	local excl allow_free="${2:-1}"
+	excl=$(normalize_plan_csv "${1:-}" 0)
+	if is_falsy "$allow_free"; then
+		case ",$excl," in
+			*",free,"*) ;;
+			*) excl="${excl:+${excl},}free" ;;
+		esac
+	fi
+	printf '%s' "$excl"
 }
 
 # 按「ok 且有额度 → ok 耗尽/exhausted → bad 不可用」分组排序，同组保持 order 原顺序
@@ -632,8 +705,9 @@ is_excluded() {
 
 # 内部：验证单个候选账号是否可用（缓存超期先刷新；exhausted:* 到期自动复查恢复）；可用返回 0，整池暂停返回 2，不可用返回 1
 _try_pick_one() {
-	local a="$1" model="$2" max="$3" f age st
+	local a="$1" model="$2" max="$3" excl_plans="${4:-}" f age st
 	is_excluded "$a" && return 1
+	[ -n "$excl_plans" ] && plan_matches "$a" "$excl_plans" && return 1
 	if ! usable "$a" "$model"; then
 		st=$(status_of "$a")
 		case "$st" in
@@ -643,6 +717,7 @@ _try_pick_one() {
 				[ "${AGYX_QUIET:-0}" = 1 ] || say "$a 曾标记额度用尽，现自动刷新复查"
 				if [ "${AGYX_QUIET:-0}" = 1 ]; then cmd_usage "$a" >/dev/null 2>&1; else cmd_usage "$a" >&2; fi
 				[ -f "$ROOT/PAUSED" ] && return 2
+				[ -n "$excl_plans" ] && plan_matches "$a" "$excl_plans" && return 1
 				if ! usable "$a" "$model"; then
 					if [ "${AGYX_QUIET:-0}" != 1 ]; then
 						case "$(status_of "$a")" in
@@ -668,6 +743,7 @@ _try_pick_one() {
 				cmd_usage "$a" >/dev/null 2>&1
 			fi
 			[ -f "$ROOT/PAUSED" ] && return 2
+			[ -n "$excl_plans" ] && plan_matches "$a" "$excl_plans" && return 1
 			if ! usable "$a" "$model"; then
 				if [ "${AGYX_QUIET:-0}" != 1 ]; then
 					case "$(status_of "$a")" in
@@ -683,15 +759,16 @@ _try_pick_one() {
 }
 
 # 按「套餐权重 × 剩余额度 / (1 + 活跃会话数) + LRU」为候选账号排位（AGYX_PICK_STRATEGY=spread，默认；设为 order 退回固定顺序）
+# 支持逗号分隔有序多档 prefer（如 ultra,pro：档位 0, 1, ..., len(prefs)）与 excl_plans（如 free,unknown）过滤。
 rank_accounts_for_pick() {
-	local model="${1:-}" prefer="${2:-}" explain="${3:-0}"
+	local model="${1:-}" prefer="${2:-}" explain="${3:-0}" excl_plans="${4:-}"
 	local gname gkey strategy="${AGYX_PICK_STRATEGY:-spread}" accts
 	accts=$(cat)
 	gname=$(group_of "$model")
 	gkey=$(group_key "$gname")
 	python3 -I - "$ACC" "$model" "$gname" "$gkey" "$prefer" "$strategy" "$explain" \
 		"${AGYX_ULTRA_WEIGHT:-20.0}" "${AGYX_PRO_WEIGHT:-1.0}" "${AGYX_MIN_PCT:-2}" "${COOLDOWN_MIN:-15}" \
-		"${AGYX_EXCLUDE_ACCOUNTS:-}" "$accts" <<'PY'
+		"${AGYX_EXCLUDE_ACCOUNTS:-}" "$excl_plans" "$accts" <<'PY'
 import datetime, math, os, re, sys
 from pathlib import Path
 
@@ -707,10 +784,27 @@ w_pro = float(sys.argv[9])
 min_pct = float(sys.argv[10])
 cooldown_min = int(float(sys.argv[11] or 0))
 excl_csv = sys.argv[12]
+excl_plan_csv = sys.argv[13]
 
-all_accts = [ln.strip() for ln in sys.argv[13].splitlines() if ln.strip()]
+all_accts = [ln.strip() for ln in sys.argv[14].splitlines() if ln.strip()]
 excluded = {x.strip() for x in excl_csv.split(",") if x.strip()}
-prefs = [x.strip().lower() for x in prefer_csv.split(",") if x.strip()]
+
+def parse_plan_list(csv_str: str, *, skip_auto: bool = False) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in (csv_str or "").split(","):
+        item = raw.strip().lower()
+        if not item:
+            continue
+        if item in ("none", "off", "0") or (skip_auto and item == "auto"):
+            continue
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+prefs = parse_plan_list(prefer_csv, skip_auto=True)
+excl_plans = parse_plan_list(excl_plan_csv, skip_auto=False)
 
 # 统计本机当前各账号活跃的 agy 进程数（读 /proc/*/cmdline 与 environ，零守护进程）
 live_counts: dict[str, int] = {}
@@ -773,11 +867,27 @@ def plan_short_and_weight(plan_raw: str) -> tuple[str, float]:
         return "Free", 0.2
     return "-", 0.8
 
-def matches_prefer(plan_raw: str, pshort: str) -> bool:
-    if not prefs:
-        return False
+def plan_item_matches(plan_raw: str, pshort: str, item: str) -> bool:
     lp, ls = plan_raw.lower(), pshort.lower()
-    return any(item == ls or (lp and item in lp) for item in prefs)
+    if item in ("unknown", "-"):
+        return ls == "-"
+    if item == ls:
+        return True
+    return bool(lp and item in lp)
+
+def pref_tier_of(plan_raw: str, pshort: str) -> tuple[int, str]:
+    if not prefs:
+        return 0, ""
+    for idx, item in enumerate(prefs):
+        if plan_item_matches(plan_raw, pshort, item):
+            return idx, item
+    return len(prefs), "other"
+
+def excluded_plan_match(plan_raw: str, pshort: str) -> str:
+    for item in excl_plans:
+        if plan_item_matches(plan_raw, pshort, item):
+            return item
+    return ""
 
 def quota_score(d: Path) -> tuple[float, bool]:
     """返回 (剩余比例 0..1, 缓存是否已知且未耗尽)"""
@@ -853,25 +963,29 @@ for idx, a in enumerate(all_accts):
     except Exception:
         last_used = 0
     avail = (weight * score) / (1.0 + live)
-    pref_tier = 0 if (prefs and matches_prefer(plan_raw, pshort)) else (1 if prefs else 0)
+    pref_tier, pref_match = pref_tier_of(plan_raw, pshort)
+    excl_plan_hit = excluded_plan_match(plan_raw, pshort)
     ok_model = model_supported(d)
     # 不可用项仍排后（交由 _try_pick_one 处理 exhausted 到期复查）
     is_bad = not (st == "ok" or st.startswith("exhausted:"))
     rows.append({
         "acct": a, "idx": idx, "st": st, "is_bad": is_bad, "excluded": a in excluded,
         "pshort": pshort, "weight": weight, "score": score, "q_ok": q_ok,
-        "live": live, "avail": avail, "last_used": last_used, "pref_tier": pref_tier,
+        "live": live, "avail": avail, "last_used": last_used,
+        "pref_tier": pref_tier, "pref_match": pref_match,
+        "plan_excluded": bool(excl_plan_hit), "excl_plan_hit": excl_plan_hit,
         "cd": in_cd(d), "ok_model": ok_model,
     })
 
 if strategy == "order":
-    rows.sort(key=lambda r: (r["pref_tier"], r["idx"]))
+    rows.sort(key=lambda r: (1 if r["plan_excluded"] else 0, r["pref_tier"], r["idx"]))
 else:
-    # 先按 prefer_plan 分桶（若指定），再跳过不支持模型/坏号，按相对 5% 对数分桶 avail_score 降序，同档按 LRU（last_used 升序）打平
+    # 先跳过被排除套餐，再按有序 prefer_plan 严格分档（0, 1, ..., len(prefs)），同档内按相对 5% 对数分桶 avail_score 降序 + LRU 打平
     def avail_bucket(v: float) -> int:
         return int(round(math.log(v) / math.log(1.05))) if v > 1e-6 else -10**9
 
     rows.sort(key=lambda r: (
+        1 if r["plan_excluded"] else 0,
         r["pref_tier"],
         0 if (not r["is_bad"] and r["ok_model"]) else 1,
         -avail_bucket(r["avail"]),
@@ -880,20 +994,31 @@ else:
     ))
 
 if explain:
-    print(f"{'ACCOUNT':20s} {'PLAN':6s} {'WT':4s} {'SCORE':6s} {'LIVE':4s} {'AVAIL':6s} {'STATUS':22s} {'FLAGS'}", file=sys.stderr)
+    prefer_desc = " > ".join(f"T{i}:{p}" for i, p in enumerate(prefs)) if prefs else "none (weighted)"
+    excl_desc = ",".join(excl_plans) if excl_plans else "none"
+    print(
+        f"[pick] strategy={strategy} model={model or '*'} group={gkey} prefer=[{prefer_desc}] exclude_plan=[{excl_desc}]",
+        file=sys.stderr,
+    )
+    print(f"{'ACCOUNT':20s} {'PLAN':6s} {'TIER':4s} {'WT':4s} {'SCORE':6s} {'LIVE':4s} {'AVAIL':6s} {'STATUS':22s} {'FLAGS'}", file=sys.stderr)
     for r in rows:
         if r["is_bad"]:
             continue
         flags = []
+        if r["plan_excluded"]:
+            flags.append(f"excl-plan({r['excl_plan_hit']})")
+        elif prefs:
+            flags.append(f"tier={r['pref_tier']}({r['pref_match']})")
         if r["excluded"]: flags.append("excl")
         if r["cd"]: flags.append("cd")
         if not r["q_ok"]: flags.append("low")
         if not r["ok_model"]: flags.append("no-model")
         if r["last_used"]: flags.append("lru=" + datetime.datetime.fromtimestamp(r["last_used"]).strftime("%H:%M"))
-        print(f"{r['acct']:20s} {r['pshort']:6s} {r['weight']:4.1f} {r['score']*100:5.0f}% {r['live']:4d} {r['avail']:6.2f} {r['st'][:22]:22s} {' '.join(flags)}", file=sys.stderr)
+        tier_str = "EXCL" if r["plan_excluded"] else (f"T{r['pref_tier']}" if prefs else "-")
+        print(f"{r['acct']:20s} {r['pshort']:6s} {tier_str:4s} {r['weight']:4.1f} {r['score']*100:5.0f}% {r['live']:4d} {r['avail']:6.2f} {r['st'][:22]:22s} {' '.join(flags)}", file=sys.stderr)
 
 for r in rows:
-    if r["is_bad"] or not r["ok_model"]:
+    if r["is_bad"] or not r["ok_model"] or r["plan_excluded"]:
         continue
     print(r["acct"])
 PY
@@ -901,27 +1026,61 @@ PY
 
 # 额度缓存超过 AGYX_REFRESH_MIN 分钟（默认 30）就先用 /usage 刷新一次再判断；AGYX_REFRESH_MIN=0 不刷新
 # 默认按「套餐权重 × 剩余额度 / (1 + 活跃会话数) + LRU」全池轮转（AGYX_PICK_STRATEGY=order 可退回固定顺序）；
-# 可选 --prefer-plan <csv> 或 AGYX_PREFER_PLAN（如 pro / ultra）限定优先套餐。
+# 可选 --prefer-plan <csv> / AGYX_PREFER_PLAN（如 ultra,pro）按有序档位严格分档；
+# 可选 --exclude-plan <csv> / AGYX_EXCLUDE_PLANS 或 AGYX_ALLOW_FREE=0 排除指定套餐（--allow-free 可覆写）。
 cmd_pick() {
-	local prefer="${AGYX_PREFER_PLAN:-}" model="" a rc max="${AGYX_REFRESH_MIN:-30}" explain="${AGYX_PICK_EXPLAIN:-0}"
+	local prefer="${AGYX_PREFER_PLAN:-}" excl_plans="${AGYX_EXCLUDE_PLANS:-}" allow_free="${AGYX_ALLOW_FREE:-1}"
+	local cli_excl_set=0 _v="" model="" a rc max="${AGYX_REFRESH_MIN:-30}" explain="${AGYX_PICK_EXPLAIN:-0}"
 	while [ $# -gt 0 ]; do
 		case "$1" in
 			--prefer-plan) prefer="${2:-}"; shift $(($# >= 2 ? 2 : 1)) ;;
 			--prefer-plan=*) prefer="${1#*=}"; shift ;;
+			--exclude-plan|--exclude-plans)
+				_v="${2:-}"
+				if [ "$cli_excl_set" -eq 0 ]; then excl_plans="$_v"; cli_excl_set=1; else excl_plans="${excl_plans:+${excl_plans},}$_v"; fi
+				shift $(($# >= 2 ? 2 : 1)) ;;
+			--exclude-plan=*|--exclude-plans=*)
+				_v="${1#*=}"
+				if [ "$cli_excl_set" -eq 0 ]; then excl_plans="$_v"; cli_excl_set=1; else excl_plans="${excl_plans:+${excl_plans},}$_v"; fi
+				shift ;;
+			--allow-free)
+				allow_free=1
+				excl_plans=$(remove_from_csv "$(normalize_plan_csv "$excl_plans" 0)" "free")
+				shift ;;
 			--explain) explain=1; shift ;;
 			--model) model="${2:-}"; shift $(($# >= 2 ? 2 : 1)) ;;
 			--model=*) model="${1#*=}"; shift ;;
+			-h|--help)
+				cat <<'EOF'
+用法：agyx pick [--prefer-plan <csv>] [--exclude-plan <csv>] [--allow-free] [--explain] [--model <模型>] [模型]
+  --prefer-plan <csv>   有序多档优先套餐（如 ultra,pro；覆盖 AGYX_PREFER_PLAN；空值/none/auto 取消偏好）
+  --exclude-plan <csv>  排除指定套餐（如 free 或 free,unknown；覆盖 AGYX_EXCLUDE_PLANS）
+  --allow-free          显式允许 Free 账号（覆写 AGYX_ALLOW_FREE=0 与环境变量中的 free 排除）
+  --explain             输出选号策略、档位、得分与排除原因到 stderr
+EOF
+				return 0 ;;
 			*) [ -z "$model" ] && model="$1"; shift ;;
 		esac
 	done
-	case "$(lower "$prefer")" in ""|none|off|0|auto) prefer="" ;; esac
+	prefer=$(normalize_plan_csv "$prefer" 1)
+	excl_plans=$(finalize_exclude_plans "$excl_plans" "$allow_free")
 	local -a ranked=()
-	local _ln; while IFS= read -r _ln; do [ -n "$_ln" ] && ranked+=("$_ln"); done < <(list_accounts | rank_accounts_for_pick "$model" "$prefer" "$explain")
+	local _ln; while IFS= read -r _ln; do [ -n "$_ln" ] && ranked+=("$_ln"); done < <(list_accounts | rank_accounts_for_pick "$model" "$prefer" "$explain" "$excl_plans")
 	for a in ${ranked[@]+"${ranked[@]}"}; do
-		_try_pick_one "$a" "$model" "$max"; rc=$?
+		_try_pick_one "$a" "$model" "$max" "$excl_plans"; rc=$?
 		[ "$rc" -eq 0 ] && { echo "$a"; return 0; }
 		[ "$rc" -eq 2 ] && return 1
 	done
+	if [ -n "$excl_plans" ]; then
+		case ",$excl_plans," in
+			*",free,"*)
+				say "无可用非 Free 账号（已排除套餐：${excl_plans}${prefer:+；优先套餐：${prefer}}；其余账号不可用/冷却中/额度耗尽），agyx ls 查看" ;;
+			*)
+				say "无可用账号（已排除套餐：${excl_plans}${prefer:+；优先套餐：${prefer}}；其余账号不可用/冷却中/额度耗尽），agyx ls 查看" ;;
+		esac
+	else
+		say "无可用账号（${prefer:+优先套餐：${prefer}；}账号池中均不可用、冷却中或额度耗尽），agyx ls 查看"
+	fi
 	return 1
 }
 
@@ -1530,7 +1689,7 @@ take_slot() { # 占一个该账号的并发位，fd 9 持有到进程结束；PE
 }
 
 cmd_run() {
-	local acct="auto" safe=0 model="" prefer_plan="${AGYX_PREFER_PLAN:-}" resume_cid="" has_skip_perm=0 is_prompt_mode=0 args=()
+	local acct="auto" safe=0 model="" prefer_plan="${AGYX_PREFER_PLAN:-}" excl_plans="${AGYX_EXCLUDE_PLANS:-}" allow_free="${AGYX_ALLOW_FREE:-1}" cli_excl_set=0 _v="" resume_cid="" has_skip_perm=0 is_prompt_mode=0 args=()
 	while [ $# -gt 0 ]; do
 		case "$1" in
 			-a|--account)
@@ -1538,6 +1697,18 @@ cmd_run() {
 			--account=*) acct="${1#*=}"; shift ;;
 			--prefer-plan) prefer_plan="${2:-}"; shift $(($# >= 2 ? 2 : 1)) ;;
 			--prefer-plan=*) prefer_plan="${1#*=}"; shift ;;
+			--exclude-plan|--exclude-plans)
+				_v="${2:-}"
+				if [ "$cli_excl_set" -eq 0 ]; then excl_plans="$_v"; cli_excl_set=1; else excl_plans="${excl_plans:+${excl_plans},}$_v"; fi
+				shift $(($# >= 2 ? 2 : 1)) ;;
+			--exclude-plan=*|--exclude-plans=*)
+				_v="${1#*=}"
+				if [ "$cli_excl_set" -eq 0 ]; then excl_plans="$_v"; cli_excl_set=1; else excl_plans="${excl_plans:+${excl_plans},}$_v"; fi
+				shift ;;
+			--allow-free)
+				allow_free=1
+				excl_plans=$(remove_from_csv "$(normalize_plan_csv "$excl_plans" 0)" "free")
+				shift ;;
 			--safe) safe=1; shift ;;
 			--dangerously-skip-permissions) has_skip_perm=1; args+=("$1"); shift ;;
 			--conversation|--resume|-r)
@@ -1585,7 +1756,7 @@ cmd_run() {
 							acct="$owner"
 						else
 							local excl="${excl_accts:+${excl_accts},}${owner}" dst=""
-							if dst=$(AGYX_EXCLUDE_ACCOUNTS="$excl" AGYX_PREFER_PLAN="$prefer_plan" cmd_pick "$model"); then
+							if dst=$(AGYX_EXCLUDE_ACCOUNTS="$excl" AGYX_PREFER_PLAN="$prefer_plan" AGYX_EXCLUDE_PLANS="$excl_plans" AGYX_ALLOW_FREE="$allow_free" cmd_pick "$model"); then
 								[ "${AGYX_QUIET:-0}" = 1 ] || say "原属账号 $owner 不可用，自动移交会话 $resume_cid 到 $dst"
 								cmd_handoff "$resume_cid" "$dst" --from "$owner" --no-run >/dev/null && acct="$dst"
 							fi
@@ -1593,12 +1764,12 @@ cmd_run() {
 					fi
 				fi
 				if [ "$acct" = auto ]; then
-					acct=$(AGYX_EXCLUDE_ACCOUNTS="$excl_accts" AGYX_PREFER_PLAN="$prefer_plan" cmd_pick "$model") || \
-						die "没有可用的账号（都标了 bad / exhausted 或额度用尽），agyx ls 查看"
+					acct=$(AGYX_EXCLUDE_ACCOUNTS="$excl_accts" AGYX_PREFER_PLAN="$prefer_plan" AGYX_EXCLUDE_PLANS="$excl_plans" AGYX_ALLOW_FREE="$allow_free" cmd_pick "$model") || \
+						die "没有可用的账号（都标了 bad / exhausted、被套餐规则排除或额度用尽），agyx ls 查看"
 				fi
 				[ "${AGYX_QUIET:-0}" = 1 ] || say "使用账号 $acct"
 			else
-				acct=$(AGYX_EXCLUDE_ACCOUNTS="$excl_accts" AGYX_PREFER_PLAN="$prefer_plan" cmd_pick "$model") || {
+				acct=$(AGYX_EXCLUDE_ACCOUNTS="$excl_accts" AGYX_PREFER_PLAN="$prefer_plan" AGYX_EXCLUDE_PLANS="$excl_plans" AGYX_ALLOW_FREE="$allow_free" cmd_pick "$model") || {
 					check_paused
 					die "账号 $prev_acct 已隔离，且没有其他可用账号可切换（已尝试：$tried_accts），agyx ls 查看"
 				}
@@ -1715,7 +1886,7 @@ PY
 }
 
 cmd_handoff() {
-	local cid="" dst="" src="" no_run=0 force=0 model="" prefer_plan="${AGYX_PREFER_PLAN:-}"
+	local cid="" dst="" src="" no_run=0 force=0 model="" prefer_plan="${AGYX_PREFER_PLAN:-}" excl_plans="${AGYX_EXCLUDE_PLANS:-}" allow_free="${AGYX_ALLOW_FREE:-1}" cli_excl_set=0 _v=""
 	local -a pass_args=()
 	while [ $# -gt 0 ]; do
 		case "$1" in
@@ -1725,6 +1896,18 @@ cmd_handoff() {
 			--to=*) dst="${1#*=}"; shift ;;
 			--prefer-plan) [ $# -ge 2 ] || die "--prefer-plan 缺少参数"; prefer_plan="$2"; shift 2 ;;
 			--prefer-plan=*) prefer_plan="${1#*=}"; shift ;;
+			--exclude-plan|--exclude-plans)
+				[ $# -ge 2 ] || die "--exclude-plan 缺少参数"; _v="$2"
+				if [ "$cli_excl_set" -eq 0 ]; then excl_plans="$_v"; cli_excl_set=1; else excl_plans="${excl_plans:+${excl_plans},}$_v"; fi
+				shift 2 ;;
+			--exclude-plan=*|--exclude-plans=*)
+				_v="${1#*=}"
+				if [ "$cli_excl_set" -eq 0 ]; then excl_plans="$_v"; cli_excl_set=1; else excl_plans="${excl_plans:+${excl_plans},}$_v"; fi
+				shift ;;
+			--allow-free)
+				allow_free=1
+				excl_plans=$(remove_from_csv "$(normalize_plan_csv "$excl_plans" 0)" "free")
+				shift ;;
 			--no-run|--dry-copy) no_run=1; shift ;;
 			--force) force=1; shift ;;
 			--model) [ $# -ge 2 ] || die "--model 缺少模型名"; model="$2"; pass_args+=("$1" "$2"); shift 2 ;;
@@ -1754,7 +1937,7 @@ cmd_handoff() {
 	[ -f "$ACC/$src/home/.gemini/antigravity-cli/conversations/$cid.db" ] || die "源账号 $src 里找不到会话 $cid"
 	if [ -z "$dst" ] || [ "$dst" = auto ]; then
 		local excl="${AGYX_EXCLUDE_ACCOUNTS:+${AGYX_EXCLUDE_ACCOUNTS},}${src}"
-		dst=$(AGYX_EXCLUDE_ACCOUNTS="$excl" AGYX_PREFER_PLAN="$prefer_plan" cmd_pick "$model") || \
+		dst=$(AGYX_EXCLUDE_ACCOUNTS="$excl" AGYX_PREFER_PLAN="$prefer_plan" AGYX_EXCLUDE_PLANS="$excl_plans" AGYX_ALLOW_FREE="$allow_free" cmd_pick "$model") || \
 			die "找不到可接收移交的下一个可用账号（已排除源账号 $src），agyx ls 查看"
 	fi
 	[ "$dst" != "$src" ] || die "源账号和目标账号都是 $src，无需移交"
@@ -2094,6 +2277,49 @@ cmd_telemetry() {
 	done
 }
 
+cmd_resolve_agy() {
+	local a="${1:-}"
+	if [ -z "$a" ]; then
+		printf '%s\n' "$AGY"
+		return 0
+	fi
+	[[ "$a" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "账号名格式不对：$a"
+	agy_for_account "$a"
+}
+
+cmd_mark() {
+	local a="${1:-}" kind="${2:-}" detail="${3:-}" group="" reason=""
+	[ -n "$a" ] && [ -n "$kind" ] || die "用法：agyx mark <名字> <429|exhausted|bad|ok> [模型|组|原因]"
+	[[ "$a" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "账号名格式不对：$a"
+	[ -f "$(token_of "$ACC/$a/home")" ] || die "没有账号 $a（agyx ls 查看）"
+	case "$(lower "$kind")" in
+		429|exhausted)
+			case "$(lower "$detail")" in
+				""|all) group=all ;;
+				claude|gemini|argon) group=$(lower "$detail") ;;
+				*) group=$(group_key "$(group_of "$detail")") ;;
+			esac
+			echo "exhausted:$group:$(now)" > "$ACC/$a/status"
+			date +%s > "$ACC/$a/last_429.$group"
+			say "已标记 $a：$group 组额度耗尽并进入 ${COOLDOWN_MIN}m 冷却"
+			;;
+		bad)
+			reason="${detail:-manual}"
+			reason=$(printf '%s' "$reason" | tr ':\r\n\t' '    ' | sed 's/^ *//;s/ *$//')
+			[ -n "$reason" ] || reason="manual"
+			echo "bad:$reason:$(now)" > "$ACC/$a/status"
+			say "已标记 $a 为 bad（$reason），未暂停整池"
+			;;
+		ok)
+			echo ok > "$ACC/$a/status"
+			say "已恢复 $a 状态为 ok"
+			;;
+		*)
+			die "不支持的标记类型：$kind（可选：429 / exhausted / bad / ok）"
+			;;
+	esac
+}
+
 case "${1:-}" in
 	login) shift; cmd_login "$@" ;;
 	save) shift; cmd_save "$@" ;;
@@ -2112,6 +2338,8 @@ case "${1:-}" in
 	pause) shift; pause_pool "${*:-手动暂停}" ;;
 	resume) rm -f "$ROOT/PAUSED"; python3 -I -c 'import sys, time; open(sys.argv[1], "w").write(f"{time.time():.6f}\n")' "$ROOT/RESUMED_AT" 2>/dev/null || date +%s > "$ROOT/RESUMED_AT"; say "已恢复。标成 bad 的号不会自动恢复，确认后 echo ok > $ACC/<名字>/status" ;;
 	env) shift; [ -n "${1:-}" ] || die "用法：agyx env <名字>"; acct_env "$1" ;;
+	resolve-agy) shift; cmd_resolve_agy "$@" ;;
+	mark) shift; cmd_mark "$@" ;;
 	-h|--help|--agyx-help) awk 'NR==1{next} /^set -u/{exit} {sub(/^# ?/,""); print}' "$0" ;;
 	*) cmd_run "$@" ;;
 esac
