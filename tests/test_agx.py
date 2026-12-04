@@ -3097,5 +3097,357 @@ class AgxCompanionToolsTests(unittest.TestCase):
         self.assertEqual(hits, [], f"Sensitive/internal patterns found: {hits}")
 
 
+class AgxPluginLoaderTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="agx_plugin_test_"))
+        self.real_home = self.tmp / "home"
+        self.real_home.mkdir()
+        self.pool = self.tmp / "pool"
+        self.pool.mkdir()
+        self.plugin_dir = self.tmp / "plugins"
+        self.fake_agy = self.tmp / "fake_agy"
+        write_executable(
+            self.fake_agy,
+            """#!/usr/bin/env bash
+set -euo pipefail
+printf 'ARGS=%s\\n' "$*"
+printf 'CLOUD_CODE_URL=%s\\n' "${CLOUD_CODE_URL:-}"
+printf 'NO_PROXY=%s\\n' "${NO_PROXY:-}"
+printf 'WRAP_TRACE=%s\\n' "${TEST_WRAP_TRACE:-}"
+printf 'RUN_FLAGS=%s\\n' "${AGX_PLUGIN_RUN_FLAGS:-}"
+if [ -n "${AGX_KEEPALIVE_STATE_FILE:-}" ] && [ -f "$AGX_KEEPALIVE_STATE_FILE" ]; then
+    printf 'STATE_EXISTS=1\\n'
+    if [ -n "${TEST_STATUSLINE_SH:-}" ] && [ -f "$TEST_STATUSLINE_SH" ]; then
+        sl_out=$(printf '{"session_id":"sess-e2e-1","model":{"display_name":"Gemini 4"},"workspace":{"current_dir":"%s"}}' "$PWD" | bash "$TEST_STATUSLINE_SH" 2>/dev/null || true)
+        printf 'STATUSLINE=%s\\n' "$(printf '%s' "$sl_out" | tr '\\n' '|')"
+    fi
+else
+    printf 'STATE_EXISTS=0\\n'
+fi
+""",
+        )
+        make_account(self.pool, "acct1", plan="Google AI Pro")
+
+    def tearDown(self) -> None:
+        import shutil
+
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        e = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(self.real_home),
+            "AGYX_REAL_HOME": str(self.real_home),
+            "AGYX_ROOT": str(self.pool),
+            "AGYX_PLUGIN_DIR": str(self.plugin_dir),
+            "AGYX_AGY": str(self.fake_agy),
+            "AGYX_REFRESH_MIN": "0",
+            "AGYX_PROXY": "keep",
+            "AGYX_QUIET": "1",
+        }
+        if extra:
+            e.update(extra)
+        return e
+
+    def run_agx(self, args: list[str], extra_env: dict[str, str] | None = None, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", str(AGX_BIN), *args],
+            env=self.env(extra_env),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
+    def make_demo_plugin(self, root: Path, name: str = "demo-plug", run_flags: list[str] | None = None) -> Path:
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "plugin.json").write_text(
+            json.dumps(
+                {
+                    "name": name,
+                    "version": "0.1.0",
+                    "defaultEnabled": False,
+                    "runFlags": run_flags if run_flags is not None else ["--demo-opt"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        write_executable(
+            root / "commands" / "hello",
+            "#!/usr/bin/env bash\nset -euo pipefail\necho \"HELLO_FROM_${AGX_PLUGIN_DIR##*/}:$*\"\n",
+        )
+        write_executable(
+            root / "hooks" / "on_install.sh",
+            "#!/usr/bin/env bash\nset -euo pipefail\nprintf 'ran\\n' > \"$AGX_PLUGIN_DIR/.on_install_ran\"\n",
+        )
+        write_executable(
+            root / "hooks" / "wrap_agy",
+            f"#!/usr/bin/env bash\nset -euo pipefail\nexport TEST_WRAP_TRACE=\"${{TEST_WRAP_TRACE:+${{TEST_WRAP_TRACE}},}}{name}\"\nexec \"$@\"\n",
+        )
+        write_executable(
+            root / "statusline.d" / "10-demo.sh",
+            "#!/usr/bin/env bash\nset -euo pipefail\ncat >/dev/null\nprintf 'demo-badge\\n'\n",
+        )
+        return root
+
+    def test_zero_plugins_compat_readonly_list_and_zero_business_keywords(self) -> None:
+        import re
+
+        # Core agx files must contain zero keepalive/keeper business keywords
+        for target in (AGX_BIN, STATUSLINE_SH):
+            text = target.read_text(encoding="utf-8")
+            self.assertIsNone(
+                re.search(r"keepalive|keeper", text, flags=re.IGNORECASE),
+                f"{target.name} must remain strictly generic without business keywords",
+            )
+
+        # plugin list is strictly read-only when plugin dir does not exist
+        fresh_pool = self.tmp / "fresh_pool"
+        r_list = self.run_agx(["plugin", "list"], extra_env={"AGYX_ROOT": str(fresh_pool)})
+        self.assertEqual(r_list.returncode, 0, r_list.stderr)
+        self.assertFalse(self.plugin_dir.exists())
+        self.assertFalse(fresh_pool.exists())
+
+        # Zero-plugin run and statusline preserve original behavior
+        r_run = self.run_agx(["-a", "acct1", "--safe", "ping"])
+        self.assertEqual(r_run.returncode, 0, r_run.stderr)
+        self.assertIn("ARGS=ping", r_run.stdout)
+        self.assertIn("WRAP_TRACE=\n", r_run.stdout)
+
+        sl = subprocess.run(
+            ["bash", str(STATUSLINE_SH)],
+            input=json.dumps({"model": {"display_name": "Gemini"}, "workspace": {"current_dir": str(self.tmp)}}),
+            env=self.env(),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(sl.returncode, 0, sl.stderr)
+        self.assertIn("Gemini", sl.stdout)
+        self.assertNotIn("demo-badge", sl.stdout)
+
+    def test_plugin_lifecycle_default_disabled_enable_disable_remove(self) -> None:
+        src = self.make_demo_plugin(self.tmp / "src_demo")
+        # Even if source erroneously contains .enabled, install must strip it (disabled by default)
+        (src / ".enabled").write_text("1\n", encoding="utf-8")
+
+        r_inst = self.run_agx(["plugin", "install", str(src)])
+        self.assertEqual(r_inst.returncode, 0, r_inst.stderr)
+        installed = self.plugin_dir / "demo-plug"
+        self.assertTrue(installed.is_dir())
+        self.assertFalse((installed / ".enabled").exists())
+
+        r_list = self.run_agx(["plugin", "list"])
+        self.assertEqual(r_list.returncode, 0, r_list.stderr)
+        self.assertRegex(r_list.stdout, r"demo-plug\s+disabled")
+
+        # While disabled: wrap_agy, commands/hello, runFlags, and statusline.d are inactive
+        r_run_off = self.run_agx(["-a", "acct1", "--safe", "--demo-opt"])
+        self.assertEqual(r_run_off.returncode, 0, r_run_off.stderr)
+        self.assertIn("ARGS=--demo-opt", r_run_off.stdout)
+        self.assertIn("WRAP_TRACE=\n", r_run_off.stdout)
+        sl_off = subprocess.run(
+            ["bash", str(STATUSLINE_SH)],
+            input=json.dumps({"model": {"display_name": "Gemini"}, "workspace": {"current_dir": str(self.tmp)}}),
+            env=self.env(),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(sl_off.returncode, 0, sl_off.stderr)
+        self.assertNotIn("demo-badge", sl_off.stdout)
+
+        # Enable plugin
+        r_en = self.run_agx(["plugin", "enable", "demo-plug"])
+        self.assertEqual(r_en.returncode, 0, r_en.stderr)
+        self.assertTrue((installed / ".enabled").is_file())
+        self.assertTrue((installed / ".on_install_ran").is_file())
+
+        r_cmd = self.run_agx(["hello", "world"])
+        self.assertEqual(r_cmd.returncode, 0, r_cmd.stderr)
+        self.assertEqual(r_cmd.stdout.strip(), "HELLO_FROM_demo-plug:world")
+
+        r_run_on = self.run_agx(["-a", "acct1", "--safe", "--demo-opt", "task"])
+        self.assertEqual(r_run_on.returncode, 0, r_run_on.stderr)
+        self.assertIn("ARGS=task", r_run_on.stdout)
+        self.assertNotIn("--demo-opt", r_run_on.stdout.splitlines()[0])
+        self.assertIn("WRAP_TRACE=demo-plug", r_run_on.stdout)
+        self.assertIn("RUN_FLAGS=--demo-opt", r_run_on.stdout)
+
+        sl_on = subprocess.run(
+            ["bash", str(STATUSLINE_SH)],
+            input=json.dumps({"model": {"display_name": "Gemini"}, "workspace": {"current_dir": str(self.tmp)}}),
+            env=self.env(),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(sl_on.returncode, 0, sl_on.stderr)
+        self.assertIn("demo-badge", sl_on.stdout)
+
+        # Disable plugin
+        r_dis = self.run_agx(["plugin", "disable", "demo-plug"])
+        self.assertEqual(r_dis.returncode, 0, r_dis.stderr)
+        self.assertFalse((installed / ".enabled").exists())
+        r_run_after = self.run_agx(["-a", "acct1", "--safe", "ping"])
+        self.assertEqual(r_run_after.returncode, 0, r_run_after.stderr)
+        self.assertIn("WRAP_TRACE=\n", r_run_after.stdout)
+
+        # Remove plugin
+        r_rm = self.run_agx(["plugin", "remove", "demo-plug"])
+        self.assertEqual(r_rm.returncode, 0, r_rm.stderr)
+        self.assertFalse(installed.exists())
+
+    def test_plugin_name_security_traversal_and_marketplace_and_git_install(self) -> None:
+        sentinel = self.tmp / "do_not_delete"
+        sentinel.mkdir()
+        (sentinel / "keep.txt").write_text("safe", encoding="utf-8")
+
+        for bad in ("../do_not_delete", "..", ".", "a/b", ".hidden", "-flag"):
+            for sub in ("enable", "disable", "remove"):
+                r = self.run_agx(["plugin", sub, bad])
+                self.assertNotEqual(r.returncode, 0, f"{sub} should reject {bad}")
+            r_inst_bad = self.run_agx(["plugin", "install", str(self.tmp), "--name", bad])
+            self.assertNotEqual(r_inst_bad.returncode, 0, f"install --name should reject {bad}")
+        self.assertTrue((sentinel / "keep.txt").is_file())
+
+        # Reject traversal in plugin.json name
+        bad_src = self.tmp / "bad_manifest"
+        bad_src.mkdir()
+        (bad_src / "plugin.json").write_text(json.dumps({"name": "../escape"}), encoding="utf-8")
+        r_bad_m = self.run_agx(["plugin", "install", str(bad_src)])
+        self.assertNotEqual(r_bad_m.returncode, 0)
+
+        # Reject traversal in marketplace.json source
+        bad_mp = self.tmp / "bad_mp"
+        (bad_mp / ".claude-plugin").mkdir(parents=True)
+        (bad_mp / ".claude-plugin" / "marketplace.json").write_text(
+            json.dumps({"name": "mp", "plugins": [{"name": "evil", "source": "../../do_not_delete"}]}),
+            encoding="utf-8",
+        )
+        r_bad_mp = self.run_agx(["plugin", "install", str(bad_mp)])
+        self.assertNotEqual(r_bad_mp.returncode, 0)
+
+        # Valid marketplace.json install (default disabled)
+        good_mp = self.tmp / "good_mp"
+        (good_mp / ".claude-plugin").mkdir(parents=True)
+        self.make_demo_plugin(good_mp / "subplug", name="mp-plug")
+        (good_mp / ".claude-plugin" / "marketplace.json").write_text(
+            json.dumps({"name": "mp", "plugins": [{"name": "mp-plug", "source": "./subplug"}]}),
+            encoding="utf-8",
+        )
+        r_mp = self.run_agx(["plugin", "install", str(good_mp)])
+        self.assertEqual(r_mp.returncode, 0, r_mp.stderr)
+        self.assertTrue((self.plugin_dir / "mp-plug").is_dir())
+        self.assertFalse((self.plugin_dir / "mp-plug" / ".enabled").exists())
+
+        # Local git URL install via file://
+        git_src = self.make_demo_plugin(self.tmp / "git_plug_src", name="git-plug")
+        subprocess.run(["git", "-C", str(git_src), "init", "-b", "main"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(git_src), "config", "user.name", "Tester"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(git_src), "config", "user.email", "test@example.com"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(git_src), "add", "-A"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(git_src), "commit", "-m", "init"], check=True, capture_output=True)
+        r_git = self.run_agx(["plugin", "install", f"file://{git_src}"])
+        self.assertEqual(r_git.returncode, 0, r_git.stderr)
+        self.assertTrue((self.plugin_dir / "git-plug").is_dir())
+        self.assertFalse((self.plugin_dir / "git-plug" / ".enabled").exists())
+
+    def test_multi_wrap_chain_and_double_dash_preservation(self) -> None:
+        p1 = self.make_demo_plugin(self.tmp / "p1", name="01-first", run_flags=["--p1-flag"])
+        p2 = self.make_demo_plugin(self.tmp / "p2", name="02-second", run_flags=["--p2-flag"])
+        for p in (p1, p2):
+            self.assertEqual(self.run_agx(["plugin", "install", str(p)]).returncode, 0)
+        self.assertEqual(self.run_agx(["plugin", "enable", "01-first"]).returncode, 0)
+        self.assertEqual(self.run_agx(["plugin", "enable", "02-second"]).returncode, 0)
+
+        r = self.run_agx(["-a", "acct1", "--safe", "--p1-flag", "--", "--p2-flag"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("WRAP_TRACE=01-first,02-second", r.stdout)
+        self.assertIn("RUN_FLAGS=--p1-flag", r.stdout)
+        self.assertIn("ARGS=-- --p2-flag", r.stdout)
+
+    def test_e2e_standalone_keepalive_plugin_opt_in_double_guard(self) -> None:
+        import re
+
+        # Locate sibling standalone agx-keepalive repository without hardcoding user paths
+        candidates = []
+        if os.environ.get("AGX_KEEPALIVE_PLUGIN_DIR"):
+            candidates.append(Path(os.environ["AGX_KEEPALIVE_PLUGIN_DIR"]))
+        for anc in [REPO_ROOT, *REPO_ROOT.parents]:
+            candidates.append(anc / "agx-keepalive")
+        plugin_repo = next((c for c in candidates if (c / "plugin.json").is_file() and (c / "hooks" / "wrap_agy").is_file()), None)
+        if plugin_repo is None:
+            self.skipTest("standalone agx-keepalive sibling repo not present")
+
+        keeper_dir = self.tmp / "keeper_state"
+        extra = {
+            "AGX_KEEPALIVE_DIR": str(keeper_dir),
+            "TEST_STATUSLINE_SH": str(STATUSLINE_SH),
+        }
+
+        # 1. Install plugin -> disabled by default
+        r_inst = self.run_agx(["plugin", "install", str(plugin_repo)], extra_env=extra)
+        self.assertEqual(r_inst.returncode, 0, r_inst.stderr)
+        self.assertFalse((self.plugin_dir / "agx-keepalive" / ".enabled").exists())
+
+        r_disabled_run = self.run_agx(["-a", "acct1", "--safe"], extra_env=extra)
+        self.assertEqual(r_disabled_run.returncode, 0, r_disabled_run.stderr)
+        self.assertIn("CLOUD_CODE_URL=\n", r_disabled_run.stdout)
+
+        # 2. Enable plugin -> builds binary via on_install.sh, but session default MUST remain off
+        r_en = self.run_agx(["plugin", "enable", "agx-keepalive"], extra_env=extra, timeout=120)
+        self.assertEqual(r_en.returncode, 0, r_en.stderr)
+        self.assertTrue((self.plugin_dir / "agx-keepalive" / ".enabled").is_file())
+        self.assertTrue((self.plugin_dir / "agx-keepalive" / "bin" / "agx-keepalive-proxy").is_file())
+
+        r_status_default = self.run_agx(["keeper", "status"], extra_env=extra)
+        self.assertEqual(r_status_default.returncode, 0, r_status_default.stderr)
+        self.assertIn("有效开关:   off", r_status_default.stdout)
+
+        # Enabled without explicit opt-in -> proxy does NOT start
+        r_enabled_default_off = self.run_agx(["-a", "acct1", "--safe"], extra_env=extra)
+        self.assertEqual(r_enabled_default_off.returncode, 0, r_enabled_default_off.stderr)
+        self.assertIn("CLOUD_CODE_URL=\n", r_enabled_default_off.stdout)
+
+        # 3. Explicit --keepalive activates proxy, strips flag, and renders statusline segment
+        r_flag_on = self.run_agx(["-a", "acct1", "--safe", "--keepalive"], extra_env=extra)
+        self.assertEqual(r_flag_on.returncode, 0, r_flag_on.stderr)
+        self.assertRegex(r_flag_on.stdout, r"CLOUD_CODE_URL=http://127\.0\.0\.1:[0-9]+/[0-9a-f]{32,64}")
+        self.assertIn("127.0.0.1", r_flag_on.stdout)
+        self.assertNotIn("--keepalive", r_flag_on.stdout.splitlines()[0])
+        self.assertIn("STATE_EXISTS=1", r_flag_on.stdout)
+        self.assertIn("keeper on", r_flag_on.stdout)
+
+        # 4. Explicit `agx keeper on` activates interactive sessions, skips -p, respects --no-keepalive
+        r_on = self.run_agx(["keeper", "on"], extra_env=extra)
+        self.assertEqual(r_on.returncode, 0, r_on.stderr)
+        r_active = self.run_agx(["-a", "acct1", "--safe"], extra_env=extra)
+        self.assertEqual(r_active.returncode, 0, r_active.stderr)
+        self.assertRegex(r_active.stdout, r"CLOUD_CODE_URL=http://127\.0\.0\.1:[0-9]+/[0-9a-f]{32,64}")
+
+        r_prompt_skip = self.run_agx(["-a", "acct1", "--safe", "-p", "quick"], extra_env=extra)
+        self.assertEqual(r_prompt_skip.returncode, 0, r_prompt_skip.stderr)
+        self.assertIn("CLOUD_CODE_URL=\n", r_prompt_skip.stdout)
+
+        r_flag_off = self.run_agx(["-a", "acct1", "--safe", "--no-keepalive"], extra_env=extra)
+        self.assertEqual(r_flag_off.returncode, 0, r_flag_off.stderr)
+        self.assertIn("CLOUD_CODE_URL=\n", r_flag_off.stdout)
+
+        # 5. `agx keeper off` turns sessions back off
+        r_off = self.run_agx(["keeper", "off"], extra_env=extra)
+        self.assertEqual(r_off.returncode, 0, r_off.stderr)
+        r_after_off = self.run_agx(["-a", "acct1", "--safe"], extra_env=extra)
+        self.assertEqual(r_after_off.returncode, 0, r_after_off.stderr)
+        self.assertIn("CLOUD_CODE_URL=\n", r_after_off.stdout)
+
+        # 6. Disable plugin cleanly removes hook and statusline integration
+        r_dis = self.run_agx(["plugin", "disable", "agx-keepalive"], extra_env=extra)
+        self.assertEqual(r_dis.returncode, 0, r_dis.stderr)
+        r_after_dis = self.run_agx(["-a", "acct1", "--safe", "--keepalive"], extra_env=extra)
+        self.assertEqual(r_after_dis.returncode, 0, r_after_dis.stderr)
+        self.assertIn("CLOUD_CODE_URL=\n", r_after_dis.stdout)
+        self.assertIn("ARGS=--keepalive", r_after_dis.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

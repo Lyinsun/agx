@@ -261,6 +261,30 @@ if [ -n "$cost" ] && awk -v c="$cost" 'BEGIN { exit !(c > 0) }' 2>/dev/null; the
   extras+=("${DIM}\$$(printf '%.2f' "$cost")${R}")
 fi
 
+# 可选插件状态栏片段（仅读取已启用插件的 statusline.d/*.sh 与全局 statusline.d/*.sh；无插件时静默跳过）
+_sl_base_home="${AGYX_REAL_HOME:-${user_home:-$HOME}}"
+_sl_pdir="${AGYX_PLUGIN_DIR:-${_sl_base_home}/.config/agx/plugins}"
+if [ -d "$_sl_pdir" ]; then
+  for _pd in "$_sl_pdir"/*; do
+    [ -d "$_pd" ] && [ -f "$_pd/.enabled" ] && [ -d "$_pd/statusline.d" ] || continue
+    _pn=$(basename "$_pd")
+    [[ "$_pn" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || continue
+    for _sf in "$_pd/statusline.d"/*.sh; do
+      [ -f "$_sf" ] && [ -r "$_sf" ] || continue
+      _seg=$(printf '%s' "$input" | AGX_PLUGIN_DIR="$_pd" bash "$_sf" 2>/dev/null | head -n 1 || true)
+      [ -n "$_seg" ] && extras+=("$_seg")
+    done
+  done
+fi
+_sl_dropin="${AGYX_STATUSLINE_D:-${_sl_base_home}/.config/agx/statusline.d}"
+if [ -d "$_sl_dropin" ]; then
+  for _sf in "$_sl_dropin"/*.sh; do
+    [ -f "$_sf" ] && [ -r "$_sf" ] || continue
+    _seg=$(printf '%s' "$input" | bash "$_sf" 2>/dev/null | head -n 1 || true)
+    [ -n "$_seg" ] && extras+=("$_seg")
+  done
+fi
+
 # 第一行：模型 │ 目录 │ 分支 │ @账号 │ 会话 ID
 line="${CYAN}${model}${R}${SEP}${BLUE}${dir}${R}"
 [ -n "$branch" ] && line+="${SEP}${YEL}${branch}${R}"

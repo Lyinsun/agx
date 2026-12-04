@@ -51,6 +51,8 @@
 #                                               巡检并按需原子同步宿主机默认 agy 登录文件（默认 Ultra 优先→Pro 兜底→禁 Free/未知；
 #                                               AGYX_AGY_RESOLVER 严格 fail-closed 排除不兼容或异常账号；keep 路径目标目录零写盘，
 #                                               号池缓存新鲜或指定 --no-refresh/--dry-run 时号池与目标目录均严格零写盘；不打印任何 token 明文）
+#   agyx plugin <list|install|enable|disable|remove> [...]
+#                                               管理可选插件（目录 ${AGYX_PLUGIN_DIR:-~/.config/agx/plugins}；安装默认关闭，仅启用插件生效）
 #   AGYX_PROXY：默认 keep（沿用当前 shell 代理）；可设为 http://127.0.0.1:7890 等固定出口，或写入 ~/.config/agx/config.env
 # 选号规则（auto）：默认 spread 按 (套餐权重×剩余额度)/(1+活跃会话数) + LRU 动态轮转（设为 order 时按固定顺序用尽再换）；
 #   并发默认不限；要限时设 AGYX_PER_ACCOUNT=N，占满就等，不换号。
@@ -97,6 +99,7 @@ load_config_env
 
 ROOT="${AGYX_ROOT:-$REAL_HOME/.local/share/agy-pool}"
 ACC="$ROOT/accounts"
+PLUGIN_DIR="${AGYX_PLUGIN_DIR:-$REAL_HOME/.config/agx/plugins}"
 AGY="${AGYX_AGY:-}"
 if [ -z "$AGY" ]; then
 	if [ -x "$REAL_HOME/.local/bin/agy" ]; then
@@ -1955,6 +1958,10 @@ take_slot() { # 占一个该账号的并发位，fd 9 持有到进程结束；PE
 
 cmd_run() {
 	local acct="auto" safe=0 model="" prefer_plan="${AGYX_PREFER_PLAN:-}" allow_plans="${AGYX_ALLOW_PLANS:-}" excl_plans="${AGYX_EXCLUDE_PLANS:-}" allow_free="${AGYX_ALLOW_FREE:-1}" cli_allow_set=0 cli_excl_set=0 _v="" resume_cid="" has_skip_perm=0 is_prompt_mode=0 args=()
+	local plugin_flags_set="" plugin_run_flags="" _pf=""
+	while IFS= read -r _pf; do
+		[ -n "$_pf" ] && plugin_flags_set="${plugin_flags_set:- }${_pf} "
+	done < <(plugin_collect_run_flags)
 	while [ $# -gt 0 ]; do
 		case "$1" in
 			-a|--account)
@@ -2007,7 +2014,13 @@ cmd_run() {
 			-p=*|--prompt=*)
 				is_prompt_mode=1; args+=("$1"); shift ;;
 			--) args+=("$@"); break ;;
-			*) args+=("$1"); shift ;;
+			*)
+				if [ -n "$plugin_flags_set" ]; then
+					case "$plugin_flags_set" in
+						*" $1 "*) plugin_run_flags="${plugin_run_flags:+${plugin_run_flags} }$1"; shift; continue ;;
+					esac
+				fi
+				args+=("$1"); shift ;;
 		esac
 	done
 	if [ "$acct" = auto ] && [ ${#args[@]} -eq 1 ]; then
@@ -2122,7 +2135,20 @@ cmd_run() {
 		local before_list run_t0; before_list=$(mktemp)
 		run_t0=$(date +%s)
 		snapshot_log_files "$acct" "$before_list"
-		run_in "$h" "$agy_bin" ${run_args[@]+"${run_args[@]}"}
+		local -a _p_wraps=()
+		local _pd=""
+		while IFS= read -r _pd; do
+			[ -n "$_pd" ] && [ -f "$_pd/hooks/wrap_agy" ] && [ -x "$_pd/hooks/wrap_agy" ] && _p_wraps+=("$_pd/hooks/wrap_agy")
+		done < <(plugin_enabled_dirs)
+		if [ ${#_p_wraps[@]} -gt 0 ]; then
+			run_in "$h" env AGYX_PLUGIN_DIR="$PLUGIN_DIR" AGX_PLUGIN_RUN_FLAGS="$plugin_run_flags" \
+				AGX_RUN_SUBCMD="$sub" AGX_RUN_HAS_PROMPT="$is_prompt_mode" AGX_RUN_RESUME_CID="$resume_cid" \
+				AGX_RUN_ACCOUNT="$acct" AGX_RUN_MODEL="$model" AGX_RUN_HOME="$h" AGX_RUN_SAFE="$safe" \
+				AGYX_PROXY="$PROXY" AGYX_NO_PROXY="$NO_PROXY_VAL" \
+				"${_p_wraps[@]}" "$agy_bin" ${run_args[@]+"${run_args[@]}"}
+		else
+			run_in "$h" "$agy_bin" ${run_args[@]+"${run_args[@]}"}
+		fi
 		local rc=$?
 		exec 9>&- || true
 		scan_logs "$acct" "$before_list" "$model" || true
@@ -3403,10 +3429,151 @@ PY
 	return 0
 }
 
+# ---------- 通用插件底座（目录只读发现 / 安装默认关闭 / 严格名称防穿越） ----------
+plugin_valid_name() {
+	local n="${1:-}"
+	[ -n "$n" ] && [ "$n" != "." ] && [ "$n" != ".." ] && [[ "$n" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+}
+plugin_enabled_dirs() {
+	[ -d "$PLUGIN_DIR" ] || return 0
+	local d n
+	for d in "$PLUGIN_DIR"/*; do
+		[ -d "$d" ] || continue
+		n=$(basename "$d"); plugin_valid_name "$n" && [ -f "$d/.enabled" ] && printf '%s\n' "$d"
+	done
+}
+plugin_collect_run_flags() {
+	local -a dirs=(); local d
+	while IFS= read -r d; do [ -n "$d" ] && dirs+=("$d"); done < <(plugin_enabled_dirs)
+	[ ${#dirs[@]} -gt 0 ] || return 0
+	python3 -I - "${dirs[@]}" <<'PY' 2>/dev/null || true
+import json, re, sys
+from pathlib import Path
+seen = set()
+for raw in sys.argv[1:]:
+    try: data = json.loads((Path(raw) / "plugin.json").read_text(encoding="utf-8"))
+    except Exception: continue
+    for fl in (data.get("runFlags") if isinstance(data, dict) and isinstance(data.get("runFlags"), list) else []):
+        if isinstance(fl, str) and re.fullmatch(r"--[A-Za-z0-9][A-Za-z0-9_-]*", fl) and fl not in seen:
+            seen.add(fl); print(fl)
+PY
+}
+plugin_dispatch_cmd() {
+	local cmd="${1:-}" d bin
+	[ -n "$cmd" ] && [[ "$cmd" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || return 0
+	while IFS= read -r d; do
+		bin="$d/commands/$cmd"
+		if [ -n "$d" ] && [ -f "$bin" ] && [ -x "$bin" ]; then
+			shift
+			exec env AGX_PLUGIN_DIR="$d" AGYX_PLUGIN_DIR="$PLUGIN_DIR" AGYX_REAL_HOME="$REAL_HOME" \
+				AGYX_ROOT="$ROOT" AGYX_PROXY="$PROXY" AGYX_NO_PROXY="$NO_PROXY_VAL" "$bin" "$@"
+		fi
+	done < <(plugin_enabled_dirs)
+}
+cmd_plugin() {
+	local action="${1:-list}"; [ $# -gt 0 ] && shift
+	case "$action" in
+		list|ls)
+			[ -d "$PLUGIN_DIR" ] || { echo "(无已安装插件)"; return 0; }
+			local found=0 d n st
+			for d in "$PLUGIN_DIR"/*; do
+				[ -d "$d" ] || continue
+				n=$(basename "$d"); plugin_valid_name "$n" || continue
+				st="disabled"; [ -f "$d/.enabled" ] && st="enabled"
+				printf '%-24s %s\n' "$n" "$st"; found=1
+			done
+			[ "$found" -eq 1 ] || echo "(无已安装插件)" ;;
+		install)
+			local src="${1:-}" want_name=""
+			[ -n "$src" ] || die "用法：agyx plugin install <目录|git地址> [--name <名称>]"
+			shift
+			while [ $# -gt 0 ]; do
+				case "$1" in
+					--name) [ $# -ge 2 ] || die "--name 缺少参数"; want_name="$2"; shift 2 ;;
+					--name=*) want_name="${1#*=}"; shift ;;
+					*) die "未知参数：$1" ;;
+				esac
+			done
+			[ -z "$want_name" ] || plugin_valid_name "$want_name" || die "插件名称不合法：$want_name"
+			mkdir -p "$PLUGIN_DIR"; chmod 700 "$PLUGIN_DIR" 2>/dev/null || true
+			local installed
+			installed=$(python3 -I - "$PLUGIN_DIR" "$src" "$want_name" <<'PY'
+import json, os, re, shutil, subprocess, sys, tempfile
+from pathlib import Path
+pdir, src_raw, want = Path(sys.argv[1]).resolve(), sys.argv[2], sys.argv[3].strip()
+ok_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+def die(m): print(f"agyx: {m}", file=sys.stderr); sys.exit(2)
+def is_git(s): return s.startswith(("http://", "https://", "git@", "ssh://", "file://")) or s.endswith(".git")
+def clone_git(url, dst):
+    cp = subprocess.run(["git", "clone", "--depth", "1", url, str(dst)], capture_output=True, text=True)
+    if cp.returncode != 0: die(f"拉取插件失败：{cp.stderr.strip() or cp.stdout.strip()}")
+    return dst.resolve()
+tmp = Path(tempfile.mkdtemp(prefix=".plugin-stage-", dir=str(pdir)))
+try:
+    src_dir = Path(src_raw).resolve() if Path(src_raw).is_dir() else (clone_git(src_raw, tmp / "clone") if is_git(src_raw) else die(f"找不到插件源：{src_raw}"))
+    mp = src_dir / ".claude-plugin" / "marketplace.json"
+    if not (src_dir / "plugin.json").is_file() and mp.is_file():
+        try: mdata = json.loads(mp.read_text(encoding="utf-8"))
+        except Exception as e: die(f"marketplace.json 解析失败：{e}")
+        plist = [p for p in (mdata.get("plugins") or []) if isinstance(p, dict)] if isinstance(mdata, dict) else []
+        picked = next((p for p in plist if p.get("name") == want), None) if want else (plist[0] if len(plist) == 1 else None)
+        if not picked: die("无法从 marketplace.json 唯一定位插件（请传 --name）")
+        psrc = str(picked.get("source") or ".").strip()
+        if is_git(psrc): src_dir = clone_git(psrc, tmp / "subclone")
+        else:
+            cand = (src_dir / psrc).resolve()
+            try: cand.relative_to(src_dir)
+            except ValueError: die(f"marketplace.json 插件路径越界：{psrc}")
+            if not cand.is_dir(): die(f"marketplace.json 插件路径不存在：{psrc}")
+            src_dir = cand
+        want = want or str(picked.get("name") or "").strip()
+    name = want
+    if not name and (src_dir / "plugin.json").is_file():
+        try: name = str(json.loads((src_dir / "plugin.json").read_text(encoding="utf-8")).get("name") or "").strip()
+        except Exception: name = ""
+    name = name or src_dir.name
+    if name in (".", "..") or not ok_re.fullmatch(name): die(f"插件名称不合法：{name}")
+    dst = pdir / name
+    if dst.exists() or dst.is_symlink(): die(f"插件已存在：{name}（如需重装请先 agyx plugin remove {name}）")
+    staged = tmp / name
+    shutil.copytree(src_dir, staged, symlinks=False, ignore=shutil.ignore_patterns(".git", ".enabled", "__pycache__"))
+    en = staged / ".enabled"
+    if en.exists() or en.is_symlink(): en.unlink()
+    os.replace(staged, dst); print(name)
+finally: shutil.rmtree(tmp, ignore_errors=True)
+PY
+			) || exit $?
+			say "已安装插件 $installed（默认关闭；运行 agx plugin enable $installed 启用）" ;;
+		enable)
+			local n="${1:-}" d; plugin_valid_name "$n" || die "插件名称不合法：$n"
+			d="$PLUGIN_DIR/$n"; [ -d "$d" ] || die "插件未安装：$n"
+			[ -f "$d/hooks/on_install.sh" ] && [ -x "$d/hooks/on_install.sh" ] && \
+				{ env AGX_PLUGIN_DIR="$d" AGYX_PLUGIN_DIR="$PLUGIN_DIR" AGYX_REAL_HOME="$REAL_HOME" "$d/hooks/on_install.sh" || die "插件初始化失败：$n"; }
+			atomic_write_file "$d/.enabled" "1" || die "启用插件失败：$n"
+			chmod 600 "$d/.enabled" 2>/dev/null || true; say "已启用插件 $n" ;;
+		disable)
+			local n="${1:-}" d; plugin_valid_name "$n" || die "插件名称不合法：$n"
+			d="$PLUGIN_DIR/$n"; [ -d "$d" ] || die "插件未安装：$n"
+			rm -f "$d/.enabled"; say "已停用插件 $n" ;;
+		remove|uninstall)
+			local n="${1:-}"; plugin_valid_name "$n" || die "插件名称不合法：$n"
+			[ -d "$PLUGIN_DIR/$n" ] || [ -L "$PLUGIN_DIR/$n" ] || die "插件未安装：$n"
+			python3 -I - "$PLUGIN_DIR" "$n" <<'PY' || die "移除插件失败：$n"
+import shutil, sys; from pathlib import Path
+pdir = Path(sys.argv[1]).resolve(); tgt = pdir / sys.argv[2]
+if tgt.parent.resolve() != pdir: sys.exit(1)
+tgt.unlink() if tgt.is_symlink() else shutil.rmtree(tgt)
+PY
+			say "已移除插件 $n" ;;
+		*) die "用法：agyx plugin <list|install|enable|disable|remove> [...]" ;;
+	esac
+}
+
 # 纯只读命令分派在前，确保零写盘（不建账号池目录）
 case "${1:-}" in
 	resolve-agy) shift; cmd_resolve_agy "$@" ;;
 	sync-default) shift; cmd_sync_default "$@" ;;
+	plugin) shift; cmd_plugin "$@" ;;
 	-h|--help|--agyx-help) awk 'NR==1{next} /^set -u/{exit} {sub(/^# ?/,""); print}' "$0" ;;
 	--version|-v) exec "$AGY" "$@" ;;
 	ls|list) cmd_ls ;;
@@ -3426,5 +3593,5 @@ case "${1:-}" in
 	resume) mkdir -p "$ROOT"; rm -f "$ROOT/PAUSED"; python3 -I -c 'import sys, time; open(sys.argv[1], "w").write(f"{time.time():.6f}\n")' "$ROOT/RESUMED_AT" 2>/dev/null || date +%s > "$ROOT/RESUMED_AT"; say "已恢复。标成 bad 的号不会自动恢复，确认后 echo ok > $ACC/<名字>/status" ;;
 	env) shift; [ -n "${1:-}" ] || die "用法：agyx env <名字>"; ensure_pool_dir; acct_env "$1" ;;
 	mark) shift; cmd_mark "$@" ;;
-	*) cmd_run "$@" ;;
+	*) plugin_dispatch_cmd "$@"; cmd_run "$@" ;;
 esac
