@@ -2379,6 +2379,406 @@ fi
         self.assertTrue((dir_conflict / "antigravity-oauth-token").is_dir())
         self.assertEqual(list(dir_conflict.glob(".*.tmp.*")), [])
 
+    def test_sync_default_resolver_fail_closed_edge_cases(self) -> None:
+        future = "2099-01-01T00:00:00Z"
+        tok_u_err = "fake-token-ultra-res-err"
+        tok_u_empty = "fake-token-ultra-res-empty"
+        tok_p_std = "fake-token-pro-res-std"
+        make_account(
+            self.pool,
+            "u_err",
+            plan="Google AI Ultra",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+            token_text=tok_u_err,
+        )
+        make_account(
+            self.pool,
+            "u_empty",
+            plan="Google AI Ultra",
+            usage_rows=[("Gemini Models", "Five Hour", "95%", future)],
+            token_text=tok_u_empty,
+        )
+        make_account(
+            self.pool,
+            "p_std",
+            plan="Google AI Pro",
+            usage_rows=[("Gemini Models", "Five Hour", "80%", future)],
+            token_text=tok_p_std,
+        )
+
+        target_dir = self.tmp / "default_cli_res_fail_closed"
+        target_dir.mkdir(mode=0o700)
+        tok_file = target_dir / "antigravity-oauth-token"
+        tok_file.write_text(tok_u_err, encoding="utf-8")
+        tok_file.chmod(0o600)
+
+        # 1. Nonexistent AGYX_AGY_RESOLVER -> strict fail-closed excludes all accounts, preserves token
+        r_missing = self.run_agx(
+            ["sync-default", "--json"],
+            {
+                "AGYX_DEFAULT_CLI_DIR": str(target_dir),
+                "AGYX_AGY_BIN": str(self.fake_agy),
+                "AGYX_AGY_RESOLVER": str(self.tmp / "no_such_resolver"),
+            },
+        )
+        self.assertNotEqual(r_missing.returncode, 0)
+        j_miss = json.loads(r_missing.stdout)
+        self.assertEqual(j_miss["action"], "no-candidate")
+        self.assertEqual(set(j_miss["excluded_resolver"]), {"u_err", "u_empty", "p_std"})
+        self.assertEqual(tok_file.read_text(encoding="utf-8"), tok_u_err)
+
+        # 2. Non-executable AGYX_AGY_RESOLVER -> strict fail-closed excludes all accounts, preserves token
+        non_exec = self.tmp / "non_exec_resolver"
+        non_exec.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' {str(self.fake_agy)!r}\n", encoding="utf-8")
+        non_exec.chmod(0o644)
+        r_noexec = self.run_agx(
+            ["sync-default", "--json"],
+            {
+                "AGYX_DEFAULT_CLI_DIR": str(target_dir),
+                "AGYX_AGY_BIN": str(self.fake_agy),
+                "AGYX_AGY_RESOLVER": str(non_exec),
+            },
+        )
+        self.assertNotEqual(r_noexec.returncode, 0)
+        j_noexec = json.loads(r_noexec.stdout)
+        self.assertEqual(j_noexec["action"], "no-candidate")
+        self.assertEqual(set(j_noexec["excluded_resolver"]), {"u_err", "u_empty", "p_std"})
+        self.assertEqual(tok_file.read_text(encoding="utf-8"), tok_u_err)
+
+        # 3. Resolver exits non-zero for u_err and outputs empty string for u_empty; p_std resolves to default agy
+        flaky_res = self.tmp / "flaky_resolver"
+        write_executable(
+            flaky_res,
+            f"""#!/usr/bin/env bash
+case "$1" in
+    u_err) exit 7 ;;
+    u_empty) printf '   \\n' ; exit 0 ;;
+    *) printf '%s\\n' {str(self.fake_agy)!r} ;;
+esac
+""",
+        )
+        env_flaky = {
+            "AGYX_DEFAULT_CLI_DIR": str(target_dir),
+            "AGYX_AGY_BIN": str(self.fake_agy),
+            "AGYX_AGY_RESOLVER": str(flaky_res),
+        }
+
+        # Current is u_err (non-zero resolver exit) -> must switch away to p_std
+        r_err = self.run_agx(["sync-default", "--json"], env_flaky)
+        self.assertEqual(r_err.returncode, 0, r_err.stderr)
+        j_err = json.loads(r_err.stdout)
+        self.assertEqual(j_err["action"], "switch")
+        self.assertEqual(j_err["current"], "u_err")
+        self.assertEqual(j_err["target"], "p_std")
+        self.assertEqual(set(j_err["excluded_resolver"]), {"u_err", "u_empty"})
+        self.assertEqual(tok_file.read_text(encoding="utf-8"), tok_p_std)
+
+        # Current is u_empty (empty stdout from resolver) -> must fail-closed & switch away to p_std
+        tok_file.write_text(tok_u_empty, encoding="utf-8")
+        r_emp = self.run_agx(["sync-default", "--json"], env_flaky)
+        self.assertEqual(r_emp.returncode, 0, r_emp.stderr)
+        j_emp = json.loads(r_emp.stdout)
+        self.assertEqual(j_emp["action"], "switch")
+        self.assertEqual(j_emp["current"], "u_empty")
+        self.assertEqual(j_emp["target"], "p_std")
+        self.assertEqual(set(j_emp["excluded_resolver"]), {"u_err", "u_empty"})
+        self.assertEqual(tok_file.read_text(encoding="utf-8"), tok_p_std)
+
+    def test_sync_default_keep_zero_writes_fresh_cache_and_no_refresh(self) -> None:
+        future = "2099-01-01T00:00:00Z"
+        tok_u1 = "fake-token-zero-write-u1"
+        tok_u2 = "fake-token-zero-write-u2"
+        u1 = make_account(
+            self.pool,
+            "u1",
+            plan="Google AI Ultra",
+            usage_rows=[("Gemini Models", "Five Hour", "60%", future)],
+            last_used=200,
+            token_text=tok_u1,
+        )
+        u2 = make_account(
+            self.pool,
+            "u2",
+            plan="Google AI Ultra",
+            usage_rows=[("Gemini Models", "Five Hour", "95%", future)],
+            last_used=100,
+            token_text=tok_u2,
+        )
+
+        # Sentinel fake agy that fails loudly if refresh ever executes
+        sentinel_marker = self.tmp / "agy_invoked"
+        sentinel_agy = self.tmp / "sentinel_agy"
+        write_executable(
+            sentinel_agy,
+            f"#!/usr/bin/env bash\necho invoked > {str(sentinel_marker)!r}\nexit 0\n",
+        )
+
+        target_dir = self.tmp / "default_cli_keep_ro"
+        target_dir.mkdir(mode=0o700)
+        tok_file = target_dir / "antigravity-oauth-token"
+        tok_file.write_text(tok_u1, encoding="utf-8")
+        tok_file.chmod(0o600)
+
+        def snapshot_tree(root: Path) -> dict[str, tuple[int, int]]:
+            snap: dict[str, tuple[int, int]] = {}
+            for p in sorted(root.rglob("*")):
+                st = p.lstat()
+                snap[str(p.relative_to(root))] = (st.st_ino, st.st_mtime_ns)
+            return snap
+
+        # 1. Default AGYX_REFRESH_MIN=30 (env unset) with fresh cache (< 30m) -> strict zero writes in BOTH pool and target_dir
+        env_default_30 = self.base_env(
+            {"AGYX_DEFAULT_CLI_DIR": str(target_dir), "AGYX_AGY": str(sentinel_agy)}
+        )
+        env_default_30.pop("AGYX_REFRESH_MIN", None)
+        snap_pool_before = snapshot_tree(self.pool)
+        snap_tgt_before = snapshot_tree(target_dir)
+
+        target_dir.chmod(0o555)
+        try:
+            r_fresh = subprocess.run(
+                ["bash", str(AGX_BIN), "sync-default"],
+                env=env_default_30,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(r_fresh.returncode, 0, r_fresh.stderr)
+            self.assertIn("keep u1", r_fresh.stdout)
+            self.assertFalse(sentinel_marker.exists(), "fresh cache should not invoke agy refresh")
+            self.assertEqual(snapshot_tree(self.pool), snap_pool_before)
+            self.assertEqual(snapshot_tree(target_dir), snap_tgt_before)
+        finally:
+            target_dir.chmod(0o700)
+
+        # 2. Stale cache (2h old) + --no-refresh (even with AGYX_REFRESH_MIN=30) -> strict zero writes in BOTH pool and target_dir
+        old_ts = time.time() - 7200
+        for acc_p in (u1, u2):
+            os.utime(acc_p / "usage.tsv", (old_ts, old_ts))
+        snap_pool_stale = snapshot_tree(self.pool)
+        snap_tgt_stale = snapshot_tree(target_dir)
+
+        target_dir.chmod(0o555)
+        try:
+            r_noref = self.run_agx(
+                ["sync-default", "--no-refresh"],
+                {
+                    "AGYX_DEFAULT_CLI_DIR": str(target_dir),
+                    "AGYX_AGY": str(sentinel_agy),
+                    "AGYX_REFRESH_MIN": "30",
+                },
+            )
+            self.assertEqual(r_noref.returncode, 0, r_noref.stderr)
+            self.assertIn("keep u1", r_noref.stdout)
+            self.assertFalse(sentinel_marker.exists(), "--no-refresh must not invoke agy refresh")
+            self.assertEqual(snapshot_tree(self.pool), snap_pool_stale)
+            self.assertEqual(snapshot_tree(target_dir), snap_tgt_stale)
+        finally:
+            target_dir.chmod(0o700)
+
+        # 3. Stale cache without --no-refresh -> target_dir STILL strictly zero-write on keep (0555 target_dir succeeds)
+        target_dir.chmod(0o555)
+        try:
+            r_keep_ro = self.run_agx(
+                ["sync-default"],
+                {
+                    "AGYX_DEFAULT_CLI_DIR": str(target_dir),
+                    "AGYX_REFRESH_MIN": "30",
+                },
+            )
+            self.assertEqual(r_keep_ro.returncode, 0, r_keep_ro.stderr)
+            self.assertIn("keep u1", r_keep_ro.stdout)
+            self.assertEqual(snapshot_tree(target_dir), snap_tgt_stale)
+        finally:
+            target_dir.chmod(0o700)
+
+    def test_sync_default_refuses_all_symlinks_on_token_bak_meta(self) -> None:
+        future = "2099-01-01T00:00:00Z"
+        tok_u1 = "fake-token-symlink-guard-u1"
+        tok_outside = "OUTSIDE-SECRET-NEVER-READ-OR-OVERWRITE"
+        make_account(
+            self.pool,
+            "u1",
+            plan="Google AI Ultra",
+            usage_rows=[("Gemini Models", "Five Hour", "95%", future)],
+            token_text=tok_u1,
+        )
+
+        outside_file = self.tmp / "outside_secret_file"
+        outside_file.write_text(tok_outside, encoding="utf-8")
+        outside_dir = self.tmp / "outside_dir"
+        outside_dir.mkdir()
+        dangling_target = self.tmp / "never_created_symlink_target"
+
+        cases = [
+            ("normal_file", outside_file),
+            ("dangling", dangling_target),
+            ("directory", outside_dir),
+        ]
+        target_names = [
+            "antigravity-oauth-token",
+            "antigravity-oauth-token.bak",
+            ".agx-default-account",
+        ]
+
+        for tname in target_names:
+            for kind, link_dst in cases:
+                with self.subTest(path=tname, symlink_kind=kind):
+                    tdir = self.tmp / f"sym_{tname.replace('.', '_')}_{kind}"
+                    tdir.mkdir(mode=0o700)
+                    # Put a valid non-matching token on disk when testing .bak or .agx-default-account so switch would otherwise write
+                    if tname != "antigravity-oauth-token":
+                        (tdir / "antigravity-oauth-token").write_text("fake-token-existing-other", encoding="utf-8")
+                    link_path = tdir / tname
+                    link_path.symlink_to(link_dst)
+
+                    r = self.run_agx(["sync-default", "--json"], {"AGYX_DEFAULT_CLI_DIR": str(tdir)})
+                    self.assertNotEqual(r.returncode, 0, f"symlink {tname} ({kind}) must be rejected")
+                    data = json.loads(r.stdout)
+                    self.assertEqual(data["action"], "error")
+                    self.assertFalse(data["changed"])
+                    self.assertTrue(link_path.is_symlink(), f"symlink {tname} ({kind}) must not be overwritten")
+                    self.assertEqual(outside_file.read_text(encoding="utf-8"), tok_outside)
+                    self.assertFalse(dangling_target.exists())
+                    self.assertEqual(list(outside_dir.iterdir()), [])
+                    self.assertEqual(list(tdir.glob(".*.tmp.*")), [])
+                    self.assertNotIn(tok_outside, r.stdout + r.stderr)
+                    self.assertNotIn(tok_u1, r.stdout + r.stderr)
+
+    def test_sync_default_min_pct_validation_and_json_format(self) -> None:
+        future = "2099-01-01T00:00:00Z"
+        tok_u1 = "fake-token-minpct-u1"
+        tok_orig = "fake-token-minpct-orig"
+        make_account(
+            self.pool,
+            "u1",
+            plan="Google AI Ultra",
+            usage_rows=[("Gemini Models", "Five Hour", "80%", future)],
+            token_text=tok_u1,
+        )
+
+        target_dir = self.tmp / "default_cli_minpct_val"
+        target_dir.mkdir(mode=0o700)
+        tok_file = target_dir / "antigravity-oauth-token"
+        tok_file.write_text(tok_orig, encoding="utf-8")
+        st_before = tok_file.stat()
+
+        # All invalid --min-pct inputs must fail BEFORE any disk writes (including 1e1 with --json)
+        invalid_invocations: list[tuple[list[str], dict[str, str]]] = [
+            (["sync-default", "--min-pct", "1e1", "--json"], {}),
+            (["sync-default", "--min-pct=1E2", "--json"], {}),
+            (["sync-default", "--min-pct", "-1", "--json"], {}),
+            (["sync-default", "--min-pct=-5", "--json"], {}),
+            (["sync-default", "--min-pct", "101", "--json"], {}),
+            (["sync-default", "--min-pct", "100.1", "--json"], {}),
+            (["sync-default", "--min-pct", "abc", "--json"], {}),
+            (["sync-default", "--min-pct", "nan", "--json"], {}),
+            (["sync-default", "--min-pct", "10.", "--json"], {}),
+            (["sync-default", "--min-pct", ".5", "--json"], {}),
+            (["sync-default", "--min-pct=", "--json"], {}),
+            (["sync-default", "--min-pct"], {}),
+            (["sync-default", "--min-pct", "--dry-run"], {}),
+            (["sync-default", "--json"], {"AGYX_SYNC_DEFAULT_MIN_PCT": "1e1"}),
+        ]
+        for args, extra in invalid_invocations:
+            with self.subTest(args=args, extra=extra):
+                env = {"AGYX_DEFAULT_CLI_DIR": str(target_dir), **extra}
+                r = self.run_agx(args, env)
+                self.assertNotEqual(r.returncode, 0, f"expected rejection for {args} {extra}")
+                self.assertEqual(tok_file.read_text(encoding="utf-8"), tok_orig)
+                self.assertEqual(tok_file.stat().st_ino, st_before.st_ino)
+                self.assertFalse((target_dir / "antigravity-oauth-token.bak").exists())
+                self.assertFalse((target_dir / ".agx-default-account").exists())
+
+        # Valid decimal values serialize cleanly in JSON without guessing int() by dot presence
+        for raw_val, expected in [("0", 0), ("0.0", 0), ("10", 10), ("10.5", 10.5), ("100", 100)]:
+            with self.subTest(valid_min_pct=raw_val):
+                r_ok = self.run_agx(
+                    ["sync-default", "--dry-run", "--min-pct", raw_val, "--json"],
+                    {"AGYX_DEFAULT_CLI_DIR": str(target_dir)},
+                )
+                # For 100, u1 (80%) is below 100 -> no-candidate (rc=1), still valid JSON with min_pct=100
+                data = json.loads(r_ok.stdout)
+                self.assertEqual(data["min_pct"], expected)
+                self.assertIs(type(data["min_pct"]), type(expected))
+
+    def test_sync_default_strict_lt_min_pct_and_env_isolation(self) -> None:
+        future = "2099-01-01T00:00:00Z"
+        tok_u0 = "fake-token-ultra-zero-pct"
+        tok_p90 = "fake-token-pro-ninety-pct"
+        u0 = make_account(
+            self.pool,
+            "u0",
+            plan="Google AI Ultra",
+            usage_rows=[("Gemini Models", "Five Hour", "0%", future)],
+            token_text=tok_u0,
+        )
+        make_account(
+            self.pool,
+            "p90",
+            plan="Google AI Pro",
+            usage_rows=[("Gemini Models", "Five Hour", "90%", future)],
+            token_text=tok_p90,
+        )
+
+        target_dir = self.tmp / "default_cli_minpct_boundary"
+        target_dir.mkdir(mode=0o700)
+        tok_file = target_dir / "antigravity-oauth-token"
+
+        # 1. --min-pct 0: 0% non-exhausted/non-cooldown Ultra satisfies 0 >= 0, even when host AGYX_MIN_PCT=50
+        r_pick0 = self.run_agx(
+            ["sync-default", "--min-pct", "0"],
+            {"AGYX_DEFAULT_CLI_DIR": str(target_dir), "AGYX_MIN_PCT": "50"},
+        )
+        self.assertEqual(r_pick0.returncode, 0, r_pick0.stderr)
+        self.assertIn("switch unknown -> u0", r_pick0.stdout)
+        self.assertEqual(tok_file.read_text(encoding="utf-8"), tok_u0)
+
+        # Keep u0 at 0% with --min-pct 0 even under host AGYX_MIN_PCT=50
+        r_keep0 = self.run_agx(
+            ["sync-default", "--min-pct", "0"],
+            {"AGYX_DEFAULT_CLI_DIR": str(target_dir), "AGYX_MIN_PCT": "50"},
+        )
+        self.assertEqual(r_keep0.returncode, 0, r_keep0.stderr)
+        self.assertIn("keep u0", r_keep0.stdout)
+
+        # 2. Default sync-default (min_pct=10) ignores higher host AGYX_MIN_PCT=50
+        (u0 / "usage.tsv").write_text(f"Gemini Models\tFive Hour\t20%\t{future}\n", encoding="utf-8")
+        r_env_iso = self.run_agx(
+            ["sync-default"],
+            {"AGYX_DEFAULT_CLI_DIR": str(target_dir), "AGYX_MIN_PCT": "50"},
+        )
+        self.assertEqual(r_env_iso.returncode, 0, r_env_iso.stderr)
+        self.assertIn("keep u0", r_env_iso.stdout)
+
+        # Also when switching from unknown with default min_pct=10 under host AGYX_MIN_PCT=50 -> picks u0 (20% >= 10%)
+        tok_file.write_text("fake-token-unknown-trigger", encoding="utf-8")
+        r_env_sw = self.run_agx(
+            ["sync-default"],
+            {"AGYX_DEFAULT_CLI_DIR": str(target_dir), "AGYX_MIN_PCT": "50"},
+        )
+        self.assertEqual(r_env_sw.returncode, 0, r_env_sw.stderr)
+        self.assertIn("switch unknown -> u0", r_env_sw.stdout)
+        self.assertEqual(tok_file.read_text(encoding="utf-8"), tok_u0)
+
+        # 3. Fractional strict < boundary: 10.5% with --min-pct 10.5 keeps; 10.4% switches to p90
+        (u0 / "usage.tsv").write_text(f"Gemini Models\tFive Hour\t10.5%\t{future}\n", encoding="utf-8")
+        r_frac_eq = self.run_agx(
+            ["sync-default", "--min-pct", "10.5"],
+            {"AGYX_DEFAULT_CLI_DIR": str(target_dir)},
+        )
+        self.assertEqual(r_frac_eq.returncode, 0, r_frac_eq.stderr)
+        self.assertIn("keep u0", r_frac_eq.stdout)
+
+        (u0 / "usage.tsv").write_text(f"Gemini Models\tFive Hour\t10.4%\t{future}\n", encoding="utf-8")
+        r_frac_lt = self.run_agx(
+            ["sync-default", "--min-pct", "10.5"],
+            {"AGYX_DEFAULT_CLI_DIR": str(target_dir)},
+        )
+        self.assertEqual(r_frac_lt.returncode, 0, r_frac_lt.stderr)
+        self.assertIn("switch u0 -> p90", r_frac_lt.stdout)
+        self.assertEqual(tok_file.read_text(encoding="utf-8"), tok_p90)
+
 
 class AgxCompanionToolsTests(unittest.TestCase):
     def setUp(self) -> None:

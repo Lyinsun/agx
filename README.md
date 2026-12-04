@@ -130,7 +130,7 @@ agx ls
 | `AGYX_ALLOW_PLANS` | 空 | 逗号分隔的套餐白名单（如 `ultra,pro`），仅允许已明确识别为列表内套餐的账号，自动排除 Free 与未知套餐；CLI `--allow-plans` 覆盖 |
 | `AGYX_EXCLUDE_PLANS` | 空 | 逗号分隔的排除套餐列表（如 `free` 或 `free,unknown`）；排除 `free` 时对未知套餐默认 fail-closed；CLI `--exclude-plan` 覆盖 |
 | `AGYX_ALLOW_FREE` | `1` | 默认允许 Free 兜底；设 `0` 等价于排除 `free` 且对未知套餐 fail-closed；CLI `--allow-free` 与 `--exclude-plan free` 按先后顺序以后出现者为准 |
-| `AGYX_MIN_PCT` | `2` | 目标模型组任一未到期窗口剩余 ≤ 该百分比视为耗尽 |
+| `AGYX_MIN_PCT` | `2` | 目标模型组任一未到期窗口剩余 < 该百分比视为耗尽 |
 | `AGYX_COOLDOWN_MIN` | `15` | 触发 429 后该模型组的短冷却分钟数（`0` 关闭） |
 | `AGYX_REFRESH_MIN` | `30` | 额度缓存超过该分钟数时 `auto` 选号先自动刷新 `/usage`（`0` 关闭） |
 | `AGYX_PER_ACCOUNT` | `0` | 单账号并发上限（`0` 表示不限） |
@@ -220,17 +220,22 @@ agx handoff <会话ID> --no-run
 # 仅演练判定（零写盘，不建目录不改文件）
 agx sync-default --dry-run
 
-# 执行巡检与按需同步（默认 Ultra 优先 → Pro 兜底 → 严禁 Free/未知；自动跳过需自定义 AGYX_AGY_RESOLVER 补丁二进制的账号）
+# 执行巡检与按需同步（默认 Ultra 优先 → Pro 兜底 → 严禁 Free/未知；AGYX_AGY_RESOLVER 严格 fail-closed 排除补丁/异常账号）
 agx sync-default
 
-# 自定义阈值、模型组或输出 JSON（供脚本/监控消费）
+# 仅按本地缓存巡检（跳过过期缓存刷新；keep 时号池目录与目标目录均严格零写盘）
+agx sync-default --no-refresh
+
+# 自定义阈值、模型组或输出 JSON（供脚本/监控消费；--min-pct 严格按 < min_pct 判定，不受宿主机 AGYX_MIN_PCT 覆盖）
 agx sync-default --min-pct 15 --model gemini --json
 
 # 强制同步为当前最优候选账号（跳过粘性防抖）
 agx sync-default --force
 ```
 
-切换时会自动将旧登录文件以 `0600` 权限备份到 `antigravity-oauth-token.bak`，新文件以同目录临时文件 `0600` 原子替换并写入 `.agx-default-account`（仅含账号名与时间戳）；若池内无合规兼容账号，保持原登录文件不动并返回非 0。
+零写盘与安全语义：
+- 常规 `keep` 路径下，目标目录 `$target_dir`（`antigravity-oauth-token` / `.bak` / `.agx-default-account`）100% 严格零写盘；当号池缓存新鲜（默认 `AGYX_REFRESH_MIN=30` 且缓存 mtime 在 30 分钟内）或显式传 `--no-refresh` / `--dry-run` 时，号池目录与目标目录均为严格零写盘。
+- 切换前与读取哈希前会严格拒绝 `antigravity-oauth-token` / `.bak` / `.agx-default-account` 路径上的任何符号链接（含正常软链、悬空软链、指向目录的软链）与同名目录冲突；切换时自动将旧登录文件以 `0600` 权限备份到 `antigravity-oauth-token.bak`，新文件以同目录临时文件 `0600` 原子替换并写入 `.agx-default-account`（仅含账号名与时间戳）；若池内无合规兼容账号，保持原登录文件不动并返回非 0。
 
 #### systemd 用户级定时巡检（每 5 分钟）一键启停与回退
 
