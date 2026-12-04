@@ -1771,6 +1771,198 @@ echo "RAN_ARGS=$*"
         self.assertIn("TOS_VIOLATION via _pool", paused_file.read_text(encoding="utf-8"))
         self.assertEqual(list(self.pool.glob(".PAUSED.tmp.*")), [])
 
+    def test_word_boundary_plan_normalization_and_conflict_fail_closed(self) -> None:
+        future = "2099-01-01T00:00:00Z"
+        s_promo = make_account(
+            self.pool,
+            "s_promo",
+            plan="Starter Promotion",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+        )
+        s_conflict = make_account(
+            self.pool,
+            "s_conflict",
+            plan="Starter Pro",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+        )
+        t_trial = make_account(
+            self.pool,
+            "t_trial",
+            plan="Google AI Trial",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+        )
+
+        # 1. "Starter Promotion" -> Free (NEVER Pro); "Starter Pro" -> unknown (fail-closed)
+        r_no_free = self.run_agx(
+            ["pick", "--explain", "gemini-4-neon-high"],
+            {"AGYX_ALLOW_FREE": "0"},
+        )
+        self.assertNotEqual(r_no_free.returncode, 0)
+        self.assertEqual(r_no_free.stdout.strip(), "")
+        promo_lines = [ln for ln in r_no_free.stderr.splitlines() if ln.startswith("s_promo")]
+        conflict_lines = [ln for ln in r_no_free.stderr.splitlines() if ln.startswith("s_conflict")]
+        trial_lines = [ln for ln in r_no_free.stderr.splitlines() if ln.startswith("t_trial")]
+        self.assertEqual(len(promo_lines), 1, r_no_free.stderr)
+        self.assertIn("Free", promo_lines[0])
+        self.assertIn("excl-plan(free)", promo_lines[0])
+        self.assertEqual(len(conflict_lines), 1, r_no_free.stderr)
+        self.assertIn("excl-plan(unknown:fail-closed)", conflict_lines[0])
+        self.assertEqual(len(trial_lines), 1, r_no_free.stderr)
+        self.assertIn("Free", trial_lines[0])
+        self.assertIn("excl-plan(free)", trial_lines[0])
+
+        # 2. --allow-plans ultra,pro rejects "Starter Promotion" (free), "Starter Pro" (unknown), and Trial (free)
+        r_allow = self.run_agx(["pick", "--allow-plans", "ultra,pro", "--explain", "gemini-4-neon-high"])
+        self.assertNotEqual(r_allow.returncode, 0)
+        self.assertEqual(r_allow.stdout.strip(), "")
+        self.assertIn("not-in-allow(free)", r_allow.stderr)
+        self.assertIn("not-in-allow(unknown)", r_allow.stderr)
+
+        # 3. With a real Pro account added, --prefer-plan ultra,pro ranks real Pro ahead of Starter Promotion & Starter Pro
+        p_real = make_account(
+            self.pool,
+            "p_real",
+            plan="Google AI Pro",
+            usage_rows=[("Gemini Models", "Five Hour", "50%", future)],
+        )
+        r_tier = self.run_agx(["pick", "--prefer-plan", "ultra,pro", "gemini-4-neon-high"])
+        self.assertEqual(r_tier.returncode, 0, r_tier.stderr)
+        self.assertEqual(r_tier.stdout.strip(), "p_real")
+
+        # 4. Auto-resume (shell plan_matches/plan_is_unknown parity): refuses "Starter Promotion" and "Starter Pro" owners
+        home_agy = self.tmp / "home_agy_wb"
+        write_executable(home_agy, '#!/usr/bin/env bash\necho "RAN_HOME=$HOME"\n')
+
+        def mk_conv(acc: Path, cid: str) -> None:
+            db = acc / "home" / ".gemini" / "antigravity-cli" / "conversations" / f"{cid}.db"
+            conn = sqlite3.connect(str(db))
+            conn.execute("CREATE TABLE t (x INT);")
+            conn.commit()
+            conn.close()
+
+        cid_promo = "33333333-aaaa-bbbb-cccc-000000000001"
+        cid_conflict = "33333333-aaaa-bbbb-cccc-000000000002"
+        mk_conv(s_promo, cid_promo)
+        mk_conv(s_conflict, cid_conflict)
+
+        # AGYX_ALLOW_FREE=0 rejects s_promo owner and auto-handoffs to p_real
+        r_res_promo = self.run_agx(
+            ["-a", "auto", "--resume", cid_promo, "-p", "hi"],
+            {"AGYX_ALLOW_FREE": "0", "AGYX_AGY": str(home_agy)},
+        )
+        self.assertEqual(r_res_promo.returncode, 0, r_res_promo.stderr)
+        self.assertIn(f"RAN_HOME={p_real / 'home'}", r_res_promo.stdout)
+        (p_real / "home" / ".gemini" / "antigravity-cli" / "conversations" / f"{cid_promo}.db").unlink()
+
+        # --allow-plans ultra,pro rejects s_conflict owner and auto-handoffs to p_real
+        r_res_conflict = self.run_agx(
+            ["-a", "auto", "--allow-plans", "ultra,pro", "--resume", cid_conflict, "-p", "hi"],
+            {"AGYX_AGY": str(home_agy)},
+        )
+        self.assertEqual(r_res_conflict.returncode, 0, r_res_conflict.stderr)
+        self.assertIn(f"RAN_HOME={p_real / 'home'}", r_res_conflict.stdout)
+        (p_real / "home" / ".gemini" / "antigravity-cli" / "conversations" / f"{cid_conflict}.db").unlink()
+
+        # Without any eligible fallback, both fail-closed and never run original owner
+        r_fail_promo = self.run_agx(
+            ["-a", "auto", "--allow-plans", "ultra,pro", "--resume", cid_promo, "-p", "hi"],
+            {"AGYX_EXCLUDE_ACCOUNTS": "p_real", "AGYX_AGY": str(home_agy)},
+        )
+        self.assertNotEqual(r_fail_promo.returncode, 0)
+        self.assertNotIn("RAN_HOME=", r_fail_promo.stdout)
+
+        r_fail_conflict = self.run_agx(
+            ["-a", "auto", "--resume", cid_conflict, "-p", "hi"],
+            {"AGYX_ALLOW_FREE": "0", "AGYX_EXCLUDE_ACCOUNTS": "p_real", "AGYX_AGY": str(home_agy)},
+        )
+        self.assertNotEqual(r_fail_conflict.returncode, 0)
+        self.assertNotIn("RAN_HOME=", r_fail_conflict.stdout)
+
+    def test_atomic_write_rejects_directory_targets(self) -> None:
+        future = "2099-01-01T00:00:00Z"
+        acc = make_account(
+            self.pool,
+            "acct_dir_target",
+            plan="Google AI Ultra",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+        )
+
+        # 1. PAUSED is a directory -> mark --pool-pause and mark _pool paused MUST fail cleanly
+        paused_dir = self.pool / "PAUSED"
+        paused_dir.mkdir()
+        r_pp1 = self.run_agx(["mark", "--pool-pause", "TOS_VIOLATION"])
+        self.assertNotEqual(r_pp1.returncode, 0)
+        self.assertTrue(paused_dir.is_dir())
+        self.assertEqual(list(paused_dir.iterdir()), [])
+        self.assertEqual(list(self.pool.glob(".PAUSED.tmp.*")), [])
+
+        r_pp2 = self.run_agx(["mark", "_pool", "paused", "TOS_VIOLATION"])
+        self.assertNotEqual(r_pp2.returncode, 0)
+        self.assertTrue(paused_dir.is_dir())
+        self.assertEqual(list(paused_dir.iterdir()), [])
+        self.assertEqual(list(self.pool.glob(".PAUSED.tmp.*")), [])
+        paused_dir.rmdir()
+
+        # 2. status is a directory -> mark bad / 429 / ok MUST fail cleanly without false success
+        status_path = acc / "status"
+        status_path.unlink()
+        status_path.mkdir()
+
+        r_bad = self.run_agx(["mark", "acct_dir_target", "bad", "license_missing"])
+        self.assertNotEqual(r_bad.returncode, 0)
+        self.assertTrue(status_path.is_dir())
+        self.assertEqual(list(status_path.iterdir()), [])
+        self.assertEqual(list(acc.glob(".status.tmp.*")), [])
+
+        r_429 = self.run_agx(["mark", "acct_dir_target", "429", "gemini"])
+        self.assertNotEqual(r_429.returncode, 0)
+        self.assertTrue(status_path.is_dir())
+        self.assertEqual(list(status_path.iterdir()), [])
+
+        r_ok = self.run_agx(["mark", "acct_dir_target", "ok"])
+        self.assertNotEqual(r_ok.returncode, 0)
+        self.assertTrue(status_path.is_dir())
+        self.assertEqual(list(status_path.iterdir()), [])
+
+    def test_resolve_agy_on_existing_0555_readonly_root_zero_writes(self) -> None:
+        ro_root = self.tmp / "existing_ro_root"
+        ro_root.mkdir()
+        ro_root.chmod(0o555)
+        try:
+            r1 = self.run_agx(["resolve-agy"], {"AGYX_ROOT": str(ro_root)})
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertEqual(r1.stdout.strip(), str(self.fake_agy))
+            self.assertEqual(list(ro_root.iterdir()), [])
+
+            r2 = self.run_agx(["resolve-agy", "acct_any"], {"AGYX_ROOT": str(ro_root)})
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertEqual(r2.stdout.strip(), str(self.fake_agy))
+            self.assertEqual(list(ro_root.iterdir()), [])
+        finally:
+            ro_root.chmod(0o755)
+
+    def test_mark_429_preserves_higher_priority_bad_status(self) -> None:
+        future = "2099-01-01T00:00:00Z"
+        acc = make_account(
+            self.pool,
+            "acct_bad_prio",
+            plan="Google AI Ultra",
+            status="bad:无有效许可",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+        )
+
+        # Marking 429 on an already bad:* account writes last_429.gemini but keeps bad:无有效许可 intact
+        r_429 = self.run_agx(["mark", "acct_bad_prio", "429", "gemini"])
+        self.assertEqual(r_429.returncode, 0, r_429.stderr)
+        self.assertTrue((acc / "last_429.gemini").is_file())
+        self.assertEqual((acc / "status").read_text(encoding="utf-8").strip(), "bad:无有效许可")
+
+        # Same for exhausted alias
+        r_exh = self.run_agx(["mark", "acct_bad_prio", "exhausted", "claude"])
+        self.assertEqual(r_exh.returncode, 0, r_exh.stderr)
+        self.assertTrue((acc / "last_429.claude").is_file())
+        self.assertEqual((acc / "status").read_text(encoding="utf-8").strip(), "bad:无有效许可")
+
 
 class AgxCompanionToolsTests(unittest.TestCase):
     def setUp(self) -> None:

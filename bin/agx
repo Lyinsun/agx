@@ -129,9 +129,12 @@ umask 077
 # 只读命令（resolve-agy / --help / --version / ls / pick 无刷新等）不提前建目录；写盘命令按需调用 ensure_pool_dir
 ensure_pool_dir() { mkdir -p "$ACC"; }
 
-# 同目录临时文件 + mv 原子替换写入单文件，写失败时清理临时文件并返回非 0
+# 同目录临时文件 + mv 原子替换写入单文件，写失败或目标为目录时清理临时文件并返回非 0
 atomic_write_file() {
 	local dst="$1" content="$2" dir base tmp
+	if [ -d "$dst" ]; then
+		return 1
+	fi
 	dir=$(dirname "$dst")
 	base=$(basename "$dst")
 	tmp=$(mktemp "$dir/.${base}.tmp.XXXXXX") || return 1
@@ -139,8 +142,16 @@ atomic_write_file() {
 		rm -f "$tmp" 2>/dev/null || true
 		return 1
 	fi
+	if [ -d "$dst" ]; then
+		rm -f "$tmp" 2>/dev/null || true
+		return 1
+	fi
 	if ! mv -f "$tmp" "$dst"; then
 		rm -f "$tmp" 2>/dev/null || true
+		return 1
+	fi
+	if [ ! -f "$dst" ] || [ -d "$dst" ]; then
+		rm -f "$tmp" "$dst/$(basename "$tmp")" 2>/dev/null || true
 		return 1
 	fi
 	return 0
@@ -456,37 +467,57 @@ plan_of() {
 	fi
 }
 
+# 按非字母数字词边界分词并归入唯一规范套餐桶；未识别或命中多个冲突桶（如 "Starter Pro"）一律返回 "-"（fail-closed）
+plan_bucket_raw() {
+	local IFS=' '
+	local low norm tok bucket="" b=""
+	low=$(lower "${1:-}")
+	[ -n "$low" ] || { printf '%s\n' "-"; return 0; }
+	norm=$(printf '%s' "$low" | LC_ALL=C tr -c 'a-z0-9' ' ')
+	for tok in $norm; do
+		b=""
+		case "$tok" in
+			ultra) b="Ultra" ;;
+			pro) b="Pro" ;;
+			plus) b="Plus" ;;
+			enterprise) b="Ent" ;;
+			team|business) b="Team" ;;
+			free|standard|starter|trial) b="Free" ;;
+		esac
+		if [ -n "$b" ]; then
+			if [ -z "$bucket" ]; then
+				bucket="$b"
+			elif [ "$bucket" != "$b" ]; then
+				printf '%s\n' "-"
+				return 0
+			fi
+		fi
+	done
+	printf '%s\n' "${bucket:--}"
+}
+
 plan_short() {
-	local p low
+	local p b
 	p=$(plan_of "$1")
-	low=$(lower "$p")
-	case "$low" in
-		"") echo "-" ;;
-		*ultra*) echo "Ultra" ;;
-		*pro*) echo "Pro" ;;
-		*plus*) echo "Plus" ;;
-		*enterprise*) echo "Ent" ;;
-		*team*|*business*) echo "Team" ;;
-		*free*|*standard*|*starter*) echo "Free" ;;
-		*) printf '%.8s' "$p" ;;
-	esac
+	b=$(plan_bucket_raw "$p")
+	if [ "$b" != "-" ]; then
+		printf '%s\n' "$b"
+	elif [ -z "$p" ]; then
+		printf '%s\n' "-"
+	else
+		printf '%.8s\n' "$p"
+	fi
 }
 
 plan_is_unknown() {
-	local low
-	low=$(lower "$(plan_of "$1")")
-	case "$low" in
-		*ultra*|*pro*|*plus*|*enterprise*|*team*|*business*|*free*|*standard*|*starter*) return 1 ;;
-		*) return 0 ;;
-	esac
+	[ "$(plan_bucket_raw "$(plan_of "$1")")" = "-" ]
 }
 
 plan_matches() { # plan_matches <acct> <csv_plans>
-	local a="$1" prefs="${2:-}" p s lp ls item li
+	local a="$1" prefs="${2:-}" bucket lb item li ib
 	[ -n "$prefs" ] || return 1
-	p=$(plan_of "$a")
-	s=$(plan_short "$a")
-	lp=$(lower "$p"); ls=$(lower "$s")
+	bucket=$(plan_bucket_raw "$(plan_of "$a")")
+	lb=$(lower "$bucket")
 	local -a pitems=()
 	IFS=',' read -r -a pitems <<< "$prefs"
 	for item in ${pitems[@]+"${pitems[@]}"}; do
@@ -495,12 +526,13 @@ plan_matches() { # plan_matches <acct> <csv_plans>
 		li="${li%"${li##*[![:space:]]}"}"
 		[ -n "$li" ] || continue
 		if [ "$li" = "unknown" ] || [ "$li" = "-" ]; then
-			plan_is_unknown "$a" && return 0
+			[ "$bucket" = "-" ] && return 0
 			continue
 		fi
-		[ -n "$p" ] || continue
-		[ "$ls" = "$li" ] && return 0
-		case "$lp" in *"$li"*) return 0 ;; esac
+		[ "$bucket" != "-" ] || continue
+		[ "$lb" = "$li" ] && return 0
+		ib=$(plan_bucket_raw "$li")
+		[ "$ib" != "-" ] && [ "$ib" = "$bucket" ] && return 0
 	done
 	return 1
 }
@@ -968,28 +1000,42 @@ def read_first_line(p: Path) -> str:
         return ""
 
 def plan_short_and_weight(plan_raw: str) -> tuple[str, float]:
-    low = plan_raw.lower()
-    if "ultra" in low:
+    tokens = re.findall(r"[a-z0-9]+", plan_raw.lower())
+    if not tokens:
+        return "-", 0.8
+    buckets: set[str] = set()
+    for t in tokens:
+        if t == "ultra":
+            buckets.add("Ultra")
+        elif t == "pro":
+            buckets.add("Pro")
+        elif t == "plus":
+            buckets.add("Plus")
+        elif t == "enterprise":
+            buckets.add("Ent")
+        elif t in ("team", "business"):
+            buckets.add("Team")
+        elif t in ("free", "standard", "starter", "trial"):
+            buckets.add("Free")
+    if len(buckets) != 1:
+        # 未识别或同时命中多个冲突套餐桶（如 "Starter Pro"）：一律 fail-closed 视作 unknown
+        return "-", 0.8
+    b = next(iter(buckets))
+    if b == "Ultra":
         return "Ultra", w_ultra
-    if "pro" in low:
-        return "Pro", w_pro
-    if "plus" in low:
-        return "Plus", w_pro
-    if "enterprise" in low:
-        return "Ent", w_pro
-    if "team" in low or "business" in low:
-        return "Team", w_pro
-    if "free" in low or "standard" in low or "starter" in low:
-        return "Free", 0.2
-    return "-", 0.8
+    if b in ("Pro", "Plus", "Ent", "Team"):
+        return b, w_pro
+    return "Free", 0.2
 
 def plan_item_matches(plan_raw: str, pshort: str, item: str) -> bool:
-    lp, ls = plan_raw.lower(), pshort.lower()
     if item in ("unknown", "-"):
-        return ls == "-"
-    if item == ls:
+        return pshort == "-"
+    if pshort == "-":
+        return False
+    if item == pshort.lower():
         return True
-    return bool(lp and item in lp)
+    item_short, _ = plan_short_and_weight(item)
+    return item_short != "-" and item_short == pshort
 
 def pref_tier_of(plan_raw: str, pshort: str) -> tuple[int, str]:
     if not prefs:
@@ -2567,8 +2613,8 @@ cmd_mark() {
   agyx mark --pool-pause [原因]
   agyx mark _pool paused [原因]
 说明：
-  - 单文件采用同目录临时文件 + mv 原子替换，写失败返回非 0；
-  - 429/exhausted 先写 last_429.<组> 再写 status，并发读可立即命中冷却；
+  - 单文件采用同目录临时文件 + mv 原子替换，写失败或目标为目录时返回非 0；
+  - 429/exhausted 先写 last_429.<组> 再写 status（若当前已是 bad:* 则保留原高优先级状态不降级）；
   - mark <名字> bad 仅隔离该账号，绝不写 PAUSED；仅 --pool-pause / _pool paused 触发整池 PAUSED。
 EOF
 			return 0 ;;
@@ -2607,8 +2653,20 @@ EOF
 				*) group=$(group_key "$(group_of "$detail")") ;;
 			esac
 			atomic_write_file "$ACC/$a/last_429.$group" "$(date +%s)" || die "写入 $ACC/$a/last_429.$group 失败"
-			atomic_write_file "$ACC/$a/status" "exhausted:$group:$(now)" || die "写入 $ACC/$a/status 失败"
-			say "已标记 $a：$group 组额度耗尽并进入 ${COOLDOWN_MIN}m 冷却"
+			if [ -d "$ACC/$a/status" ]; then
+				die "写入 $ACC/$a/status 失败"
+			fi
+			local cur_status=""
+			cur_status=$(status_of "$a")
+			case "$cur_status" in
+				bad:*)
+					say "已记录 $a：$group 组 429 冷却，保留更高优先级状态 $cur_status"
+					;;
+				*)
+					atomic_write_file "$ACC/$a/status" "exhausted:$group:$(now)" || die "写入 $ACC/$a/status 失败"
+					say "已标记 $a：$group 组额度耗尽并进入 ${COOLDOWN_MIN}m 冷却"
+					;;
+			esac
 			;;
 		bad)
 			if [ $# -ge 3 ]; then

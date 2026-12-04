@@ -206,20 +206,33 @@ def read_first_line(p: Path) -> str:
 
 
 def plan_short_and_weight(plan_raw: str) -> tuple[str, float, int]:
-    low = plan_raw.lower()
-    if "ultra" in low:
+    tokens = re.findall(r"[a-z0-9]+", plan_raw.lower())
+    if not tokens:
+        return "-", 0.8, 3
+    buckets: set[str] = set()
+    for t in tokens:
+        if t == "ultra":
+            buckets.add("Ultra")
+        elif t == "pro":
+            buckets.add("Pro")
+        elif t == "plus":
+            buckets.add("Plus")
+        elif t == "enterprise":
+            buckets.add("Ent")
+        elif t in ("team", "business"):
+            buckets.add("Team")
+        elif t in ("free", "standard", "starter", "trial"):
+            buckets.add("Free")
+    if len(buckets) != 1:
+        return "-", 0.8, 3
+    b = next(iter(buckets))
+    if b == "Ultra":
         return "Ultra", W_ULTRA, 0
-    if "pro" in low:
+    if b == "Pro":
         return "Pro", W_PRO, 1
-    if "plus" in low:
-        return "Plus", W_PRO, 2
-    if "enterprise" in low:
-        return "Ent", W_PRO, 2
-    if "team" in low or "business" in low:
-        return "Team", W_PRO, 2
-    if "free" in low or "standard" in low or "starter" in low:
-        return "Free", 0.2, 4
-    return "-", 0.8, 3
+    if b in ("Plus", "Ent", "Team"):
+        return b, W_PRO, 2
+    return "Free", 0.2, 4
 
 
 def _is_agy_cmdline(cmd: list[bytes]) -> bool:
