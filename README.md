@@ -75,6 +75,9 @@ agx/
 │   └── hooks/
 │       ├── rehydrate_after_compact.py  # PreInvocation Hook：压缩后无损回水 + 跨 /fork 祖先溯源
 │       └── silent_turn_nudge.py        # PreInvocation Hook：长工具链防静默轻推
+├── deploy/
+│   ├── agx-sync-default.service.example # systemd --user 定时巡检服务模板（保护宿主机默认 agy）
+│   └── agx-sync-default.timer.example   # systemd --user 每 5 分钟触发器模板
 ├── tests/
 │   └── test_agx.py         # 隔离环境单元测试与脱敏守卫
 ├── config.env.example      # ~/.config/agx/config.env 配置模板
@@ -209,14 +212,54 @@ agx handoff <会话ID> <目标账号> -p "继续刚才的步骤"
 agx handoff <会话ID> --no-run
 ```
 
-### 4. 风控与暂停恢复
+### 4. 宿主机默认账号自动巡检兜底（`sync-default`）
+
+部分外部工具（如桌面 IDE / 托管 Bot / 定时任务）直接调用宿主机默认 `agy` 并读取 `~/.gemini/antigravity-cli/antigravity-oauth-token`。`agx sync-default` 通过 SHA-256 哈希反查当前默认账号（绝不输出任何 token 明文），在默认账号耗尽、低余量、冷却、异常、不兼容或高优先级档位恢复时原子切换，健康同档时严格 no-op 防抖：
+
+```bash
+# 仅演练判定（零写盘，不建目录不改文件）
+agx sync-default --dry-run
+
+# 执行巡检与按需同步（默认 Ultra 优先 → Pro 兜底 → 严禁 Free/未知；自动跳过需自定义 AGYX_AGY_RESOLVER 补丁二进制的账号）
+agx sync-default
+
+# 自定义阈值、模型组或输出 JSON（供脚本/监控消费）
+agx sync-default --min-pct 15 --model gemini --json
+
+# 强制同步为当前最优候选账号（跳过粘性防抖）
+agx sync-default --force
+```
+
+切换时会自动将旧登录文件以 `0600` 权限备份到 `antigravity-oauth-token.bak`，新文件以同目录临时文件 `0600` 原子替换并写入 `.agx-default-account`（仅含账号名与时间戳）；若池内无合规兼容账号，保持原登录文件不动并返回非 0。
+
+#### systemd 用户级定时巡检（每 5 分钟）一键启停与回退
+
+```bash
+# 安装并启用（使用仓库 deploy/ 模板，零个人路径硬编码）
+mkdir -p ~/.config/systemd/user
+cp deploy/agx-sync-default.service.example ~/.config/systemd/user/agx-sync-default.service
+cp deploy/agx-sync-default.timer.example   ~/.config/systemd/user/agx-sync-default.timer
+systemctl --user daemon-reload
+systemctl --user enable --now agx-sync-default.timer
+
+# 查看状态与最近日志
+systemctl --user status agx-sync-default.timer
+journalctl --user -u agx-sync-default.service -n 20 --no-pager
+
+# 停用与回退（恢复切换前自动保存的 0600 备份）
+systemctl --user disable --now agx-sync-default.timer
+cp -p ~/.gemini/antigravity-cli/antigravity-oauth-token.bak \
+      ~/.gemini/antigravity-cli/antigravity-oauth-token
+```
+
+### 5. 风控与暂停恢复
 
 - 单次运行的日志中若出现 `TOS_VIOLATION` 或 `violation of Terms of Service`，该账号会标记为 `bad:` 并自动写入 `$AGYX_ROOT/PAUSED` 暂停整池；人工确认后运行 `agx resume` 恢复。
 - 单账号自身无有效许可（`valid license of this product` / `SUBSCRIPTION_REQUIRED` / `#3501`）或资格不符（`UNSUPPORTED_LOCATION`、地区限制、年龄未验证、`VALIDATION_REQUIRED`、`invalid_grant`）只将该账号标为 `bad:` 隔离出池，不暂停整池；`-a auto` 启动/预检或非交互 `-p` 阶段命中此类单号报错会自动隔离并切换到下一个可用账号。
 - 429 额度耗尽按模型组隔离（`exhausted:gemini` / `exhausted:claude` / `exhausted:argon`），只过滤该模型组并写入对应冷却文件 `last_429.<组>`，不影响其他模型组。
 - `scan_logs` 基于运行前记录的日志文件起始字节偏移与时间戳，仅扫描本次运行新增的日志内容（已标 `bad` 账号及早于 `agx resume` 的过期进程不再重复写入 `PAUSED`），不会因历史长日志或后台 `writeTrajectoryAcls` 偶发 429 产生误判。
 
-### 5. 配套小工具
+### 6. 配套小工具
 
 #### `agx-web`：本地浏览器登录与隔离实测面板
 

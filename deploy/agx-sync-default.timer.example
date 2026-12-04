@@ -1,0 +1,12 @@
+[Unit]
+Description=Run agx sync-default every 5 minutes to protect host default agy sessions
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=15s
+Persistent=true
+Unit=agx-sync-default.service
+
+[Install]
+WantedBy=timers.target
