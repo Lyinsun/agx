@@ -295,24 +295,181 @@ def fmt_age(ts: float | None, now_s: float) -> str:
     return f"{diff // 86400}d"
 
 
-def fmt_reset(iso_str: str, now_dt: datetime.datetime) -> str:
-    if not iso_str or iso_str.startswith("1970-"):
-        return "-"
+MIN_VALID_RESET_DT = datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc)
+
+
+def parse_reset_dt(iso_str: str) -> datetime.datetime | None:
+    s = (iso_str or "").strip()
+    if not s or s.lower() in ("-", "none", "null", "n/a", "disabled"):
+        return None
+    if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", s):
+        try:
+            val = float(s)
+        except ValueError:
+            return None
+        if val <= 0:
+            return None
+        try:
+            dt = datetime.datetime.fromtimestamp(val, tz=datetime.timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            return None
+        return dt if dt >= MIN_VALID_RESET_DT else None
     try:
-        dt = datetime.datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00").replace("z", "+00:00"))
     except ValueError:
-        return iso_str
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    if dt.timestamp() <= 0 or dt < MIN_VALID_RESET_DT:
+        return None
+    return dt
+
+
+def fmt_reset(iso_str: str, now_dt: datetime.datetime, *, compact: bool = False) -> str:
+    dt = parse_reset_dt(iso_str)
+    if dt is None:
+        return "-"
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=datetime.timezone.utc)
     if dt <= now_dt:
-        return "已重置"
+        return "待刷"
     local_dt = dt.astimezone()
-    delta = dt - now_dt
-    mins = int(delta.total_seconds() // 60)
+    delta_s = (dt - now_dt).total_seconds()
+    mins = int(delta_s // 60)
+    if delta_s < 60:
+        cd = "<1m"
+        return cd if compact else f"{cd}({local_dt.strftime('%H:%M')})"
     if mins < 60:
-        return f"{mins}m后 ({local_dt.strftime('%H:%M')})"
+        cd = f"{mins}m"
+        return cd if compact else f"{cd}({local_dt.strftime('%H:%M')})"
     hours = mins // 60
+    rem_m = mins % 60
     if hours < 24:
-        return f"{hours}h{mins % 60}m ({local_dt.strftime('%H:%M')})"
-    return local_dt.strftime("%m-%d %H:%M")
+        cd = f"{hours}h{rem_m}m" if rem_m else f"{hours}h"
+        if compact:
+            return cd
+        local_now = now_dt.astimezone()
+        t_str = local_dt.strftime("%H:%M") if local_dt.date() == local_now.date() else local_dt.strftime("%m-%d %H:%M")
+        return f"{cd}({t_str})"
+    days = hours // 24
+    rem_h = hours % 24
+    if compact:
+        return local_dt.strftime("%m-%d %H:%M")
+    cd = f"{days}d{rem_h}h" if rem_h else f"{days}d"
+    return f"{cd}({local_dt.strftime('%m-%d %H:%M')})"
+
+
+def fmt_quota_pair(
+    a_val: float | None,
+    b_val: float | None,
+    a_disabled: bool = False,
+    b_disabled: bool = False,
+) -> str:
+    if a_disabled:
+        s1 = "停"
+    elif a_val is not None:
+        s1 = f"{int(round(a_val))}%"
+    else:
+        s1 = "-"
+    if b_disabled:
+        s2 = "停"
+    elif b_val is not None:
+        s2 = f"{int(round(b_val))}%"
+    else:
+        s2 = "-"
+    return fit_text(s1, 4, "right") + "/" + fit_text(s2, 4, "left")
+
+
+def parse_usage_tsv(text: str, now_dt: datetime.datetime, gname: str) -> dict[str, Any]:
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=datetime.timezone.utc)
+    g5 = gw = c5 = cw = None
+    g5_r = gw_r = c5_r = cw_r = ""
+    g5_dis = gw_dis = c5_dis = cw_dis = False
+    raw_usage: list[str] = []
+    target_vals: list[float] = []
+    quota_exhausted = False
+
+    for ln in text.splitlines():
+        p = ln.split("\t")
+        if len(p) < 3:
+            continue
+        raw_usage.append(ln)
+        grp = p[0].strip()
+        win_name = p[1].strip()
+        pct_s = p[2].strip()
+        reset_s = p[3].strip() if len(p) >= 4 else ""
+        reset_dt = parse_reset_dt(reset_s)
+        is_five = win_name.lower().startswith("five") or "5h" in win_name.lower()
+        is_disabled = pct_s.lower().startswith("disabled")
+
+        if is_disabled:
+            if reset_dt is not None and reset_dt <= now_dt:
+                eff_pct = 100.0
+                dis_flag = False
+                is_exhausted = False
+            else:
+                eff_pct = 0.0
+                dis_flag = True
+                is_exhausted = True
+        else:
+            try:
+                pct = float(pct_s.rstrip("%"))
+            except ValueError:
+                if reset_dt is not None:
+                    if grp.startswith("Gemini"):
+                        if is_five and not g5_r:
+                            g5_r = reset_s
+                        elif (not is_five) and not gw_r:
+                            gw_r = reset_s
+                    elif grp.startswith("Claude"):
+                        if is_five and not c5_r:
+                            c5_r = reset_s
+                        elif (not is_five) and not cw_r:
+                            cw_r = reset_s
+                continue
+            if reset_dt is not None and reset_dt <= now_dt:
+                eff_pct = 100.0
+                dis_flag = False
+                is_exhausted = False
+            else:
+                eff_pct = max(0.0, min(100.0, pct))
+                dis_flag = False
+                is_exhausted = pct <= MIN_PCT
+
+        if grp.startswith("Gemini"):
+            if is_five:
+                g5, g5_r, g5_dis = eff_pct, reset_s, dis_flag
+            else:
+                gw, gw_r, gw_dis = eff_pct, reset_s, dis_flag
+        elif grp.startswith("Claude"):
+            if is_five:
+                c5, c5_r, c5_dis = eff_pct, reset_s, dis_flag
+            else:
+                cw, cw_r, cw_dis = eff_pct, reset_s, dis_flag
+
+        if grp == gname:
+            target_vals.append(eff_pct / 100.0)
+            if is_exhausted:
+                quota_exhausted = True
+
+    return {
+        "g5": g5,
+        "gw": gw,
+        "c5": c5,
+        "cw": cw,
+        "g5_reset": g5_r,
+        "gw_reset": gw_r,
+        "c5_reset": c5_r,
+        "cw_reset": cw_r,
+        "g5_disabled": g5_dis,
+        "gw_disabled": gw_dis,
+        "c5_disabled": c5_dis,
+        "cw_disabled": cw_dis,
+        "raw_usage": raw_usage,
+        "target_vals": target_vals,
+        "quota_exhausted": quota_exhausted,
+    }
 
 
 def check_proxy_alive() -> tuple[bool, str]:
@@ -354,6 +511,10 @@ class AccountInfo:
     gw_reset: str = ""
     c5_reset: str = ""
     cw_reset: str = ""
+    g5_disabled: bool = False
+    gw_disabled: bool = False
+    c5_disabled: bool = False
+    cw_disabled: bool = False
     usage_mtime: float | None = None
     last_used: int = 0
     cooldown_min_left: int = 0
@@ -367,6 +528,155 @@ class AccountInfo:
     validation_url: str = ""
     validation_log: str = ""
     raw_usage_lines: list[str] = field(default_factory=list)
+
+
+def select_primary_reset(
+    acct: AccountInfo,
+    now_dt: datetime.datetime,
+    group: str = "gemini",
+) -> tuple[str, str]:
+    """Select the most critical reset summary for the main table cell.
+
+    Returns (display_text, severity) where severity is one of:
+    'exhausted', 'overdue', 'partial', 'none'.
+    """
+    if group == "claude":
+        p5, d5, r5 = acct.c5, acct.c5_disabled, acct.c5_reset
+        pw, dw, rw = acct.cw, acct.cw_disabled, acct.cw_reset
+    else:
+        p5, d5, r5 = acct.g5, acct.g5_disabled, acct.g5_reset
+        pw, dw, rw = acct.gw, acct.gw_disabled, acct.gw_reset
+
+    s5 = fmt_reset(r5, now_dt, compact=True)
+    sw = fmt_reset(rw, now_dt, compact=True)
+
+    def fmt_w(s: str) -> str:
+        if s == "-":
+            return "-"
+        if s == "待刷":
+            return "周:待刷"
+        return f"周{s}" if len(s) >= 11 else f"周:{s}"
+
+    def fmt_5(s: str) -> str:
+        if s == "-":
+            return "-"
+        return f"5h:{s}"
+
+    w_limited = dw or (pw is not None and pw <= MIN_PCT)
+    h5_limited = d5 or (p5 is not None and p5 <= MIN_PCT)
+
+    if w_limited:
+        if sw != "-":
+            return fmt_w(sw), ("overdue" if sw == "待刷" else "exhausted")
+        if s5 != "-":
+            return fmt_5(s5), ("overdue" if s5 == "待刷" else "exhausted")
+        return "周耗尽", "exhausted"
+
+    if h5_limited:
+        if s5 != "-":
+            return fmt_5(s5), ("overdue" if s5 == "待刷" else "exhausted")
+        if sw != "-":
+            return fmt_w(sw), ("overdue" if sw == "待刷" else "exhausted")
+        return ("停用" if d5 else "5h耗尽"), "exhausted"
+
+    if p5 is not None and p5 < 100.0 and s5 != "-":
+        return fmt_5(s5), ("overdue" if s5 == "待刷" else "partial")
+
+    if pw is not None and pw < 100.0 and sw != "-":
+        return fmt_w(sw), ("overdue" if sw == "待刷" else "partial")
+
+    if s5 == "待刷":
+        return "5h:待刷", "overdue"
+    if sw == "待刷":
+        return "周:待刷", "overdue"
+
+    return "-", "none"
+
+
+def compute_table_layout(max_x: int) -> dict[str, Any]:
+    """Compute responsive column visibility and widths guaranteed not to exceed max_x."""
+    show_cache = max_x >= 68
+    show_claude = max_x >= 82
+    show_reset = max_x >= 96
+    show_avail = max_x >= 106
+
+    w_num = 3
+    w_plan = 6
+    w_stat = 12
+    w_g = 11
+    w_c = 11 if show_claude else 0
+    w_reset = 13 if show_reset else 0
+    w_live = 5
+    w_avail = 6 if show_avail else 0
+    w_age = 6 if show_cache else 0
+
+    col_count = 6 + int(show_claude) + int(show_reset) + int(show_avail) + int(show_cache)
+    # 1 leading marker (' ' or '>') + (col_count - 1) inter-column spaces + non-name widths
+    fixed_non_name = 1 + (col_count - 1) + w_num + w_plan + w_stat + w_g + w_c + w_reset + w_live + w_avail + w_age
+    w_name = max(6, min(24, max_x - fixed_non_name))
+
+    return {
+        "show_cache": show_cache,
+        "show_claude": show_claude,
+        "show_reset": show_reset,
+        "show_avail": show_avail,
+        "w_num": w_num,
+        "w_name": w_name,
+        "w_plan": w_plan,
+        "w_stat": w_stat,
+        "w_g": w_g,
+        "w_c": w_c,
+        "w_reset": w_reset,
+        "w_live": w_live,
+        "w_avail": w_avail,
+        "w_age": w_age,
+        "total_width": fixed_non_name + w_name,
+    }
+
+
+def format_detail_lines(
+    cur: AccountInfo,
+    now_dt: datetime.datetime,
+    active_group: str = "gemini",
+    two_lines: bool = True,
+) -> list[tuple[str, str]]:
+    """Build footer detail line(s) for the selected account.
+
+    Returns list of (text, kind) where kind is 'error', 'active_reset', or 'secondary_reset'.
+    """
+    def _win_desc(disabled: bool, reset_s: str, peer_weekly_zero: bool) -> str:
+        r = fmt_reset(reset_s, now_dt, compact=False)
+        if disabled:
+            if r != "-":
+                return f"停/{r}"
+            if peer_weekly_zero:
+                return "停(周耗尽)"
+            return "停(-)"
+        return r
+
+    g_w_zero = cur.gw_disabled or (cur.gw is not None and cur.gw <= MIN_PCT)
+    c_w_zero = cur.cw_disabled or (cur.cw is not None and cur.cw <= MIN_PCT)
+    g5_d = _win_desc(cur.g5_disabled, cur.g5_reset, g_w_zero)
+    gw_d = _win_desc(cur.gw_disabled, cur.gw_reset, False)
+    c5_d = _win_desc(cur.c5_disabled, cur.c5_reset, c_w_zero)
+    cw_d = _win_desc(cur.cw_disabled, cur.cw_reset, False)
+
+    if two_lines:
+        if cur.is_bad:
+            diag = f" 诊断: {cur.error_hint or cur.status_raw}"
+            rst = f" 重置: G5h {g5_d}  G周 {gw_d}  | C5h {c5_d}  C周 {cw_d}"
+            return [(diag, "error"), (rst, "secondary_reset")]
+        g_line = f" Gemini重置: 5h {g5_d}  | 周 {gw_d}  | 状态:{cur.status_raw}"
+        c_line = f" Claude重置: 5h {c5_d}  | 周 {cw_d}"
+        if cur.error_hint:
+            c_line += f"  | 提示:{cur.error_hint}"
+        g_kind = "active_reset" if active_group != "claude" else "secondary_reset"
+        c_kind = "active_reset" if active_group == "claude" else "secondary_reset"
+        return [(g_line, g_kind), (c_line, c_kind)]
+
+    if cur.is_bad:
+        return [(f" 诊断: {cur.error_hint or cur.status_raw}", "error")]
+    return [(f" 重置: G5h {g5_d}  G周 {gw_d}  | C5h {c5_d}  C周 {cw_d}", "active_reset")]
 
 
 def scan_latest_log_hints(acct_dir: Path) -> tuple[str, str, str]:
@@ -428,8 +738,10 @@ def list_ordered_account_names() -> list[str]:
     return names
 
 
-def load_accounts(model: str = "") -> tuple[list[AccountInfo], str, str]:
-    now_dt = datetime.datetime.now(datetime.timezone.utc)
+def load_accounts(model: str = "", now_dt: datetime.datetime | None = None) -> tuple[list[AccountInfo], str, str]:
+    now_dt = now_dt or datetime.datetime.now(datetime.timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=datetime.timezone.utc)
     now_s = now_dt.timestamp()
     gname, gkey = group_of(model)
     live_map = count_live_processes()
@@ -490,6 +802,7 @@ def load_accounts(model: str = "") -> tuple[list[AccountInfo], str, str]:
         uf = d / "usage.tsv"
         g5 = gw = c5 = cw = None
         g5_r = gw_r = c5_r = cw_r = ""
+        g5_dis = gw_dis = c5_dis = cw_dis = False
         usage_mtime = None
         raw_usage: list[str] = []
         target_vals: list[float] = []
@@ -497,32 +810,22 @@ def load_accounts(model: str = "") -> tuple[list[AccountInfo], str, str]:
         if uf.is_file():
             try:
                 usage_mtime = uf.stat().st_mtime
-                for ln in uf.read_text(encoding="utf-8", errors="ignore").splitlines():
-                    p = ln.split("\t")
-                    if len(p) < 4:
-                        continue
-                    raw_usage.append(ln)
-                    grp, win_name, pct_s, reset_s = p[0], p[1], p[2], p[3]
-                    try:
-                        pct = float(pct_s.rstrip("%"))
-                        reset_dt = datetime.datetime.fromisoformat(reset_s.replace("Z", "+00:00"))
-                    except ValueError:
-                        continue
-                    eff_pct = 100.0 if reset_dt <= now_dt else max(0.0, min(100.0, pct))
-                    if grp.startswith("Gemini"):
-                        if win_name.startswith("Five"):
-                            g5, g5_r = eff_pct, reset_s
-                        else:
-                            gw, gw_r = eff_pct, reset_s
-                    elif grp.startswith("Claude"):
-                        if win_name.startswith("Five"):
-                            c5, c5_r = eff_pct, reset_s
-                        else:
-                            cw, cw_r = eff_pct, reset_s
-                    if grp == gname:
-                        target_vals.append(eff_pct / 100.0)
-                        if reset_dt > now_dt and pct <= MIN_PCT:
-                            quota_exhausted = True
+                parsed = parse_usage_tsv(uf.read_text(encoding="utf-8", errors="ignore"), now_dt, gname)
+                g5 = parsed["g5"]
+                gw = parsed["gw"]
+                c5 = parsed["c5"]
+                cw = parsed["cw"]
+                g5_r = parsed["g5_reset"]
+                gw_r = parsed["gw_reset"]
+                c5_r = parsed["c5_reset"]
+                cw_r = parsed["cw_reset"]
+                g5_dis = parsed["g5_disabled"]
+                gw_dis = parsed["gw_disabled"]
+                c5_dis = parsed["c5_disabled"]
+                cw_dis = parsed["cw_disabled"]
+                raw_usage = parsed["raw_usage"]
+                target_vals = parsed["target_vals"]
+                quota_exhausted = parsed["quota_exhausted"]
             except OSError:
                 pass
 
@@ -571,6 +874,10 @@ def load_accounts(model: str = "") -> tuple[list[AccountInfo], str, str]:
                 gw_reset=gw_r,
                 c5_reset=c5_r,
                 cw_reset=cw_r,
+                g5_disabled=g5_dis,
+                gw_disabled=gw_dis,
+                c5_disabled=c5_dis,
+                cw_disabled=cw_dis,
                 usage_mtime=usage_mtime,
                 last_used=last_used,
                 cooldown_min_left=cd_left,
@@ -721,6 +1028,8 @@ class AgxTui:
     def __init__(self, model: str = "", pick_mode: bool = True) -> None:
         self.model = model
         self.pick_mode = pick_mode
+        _, gkey = group_of(model)
+        self.reset_group = "claude" if gkey == "claude" else "gemini"
         self.filter_idx = 0
         self.sort_idx = 0
         self.search_query = ""
@@ -782,6 +1091,9 @@ class AgxTui:
         if 0 <= self.sel_idx < len(self.view_accounts):
             return self.view_accounts[self.sel_idx]
         return None
+
+    def toggle_reset_group(self) -> None:
+        self.reset_group = "claude" if self.reset_group == "gemini" else "gemini"
 
     def set_toast(self, msg: str, ok: bool = True, duration: float = 8.0) -> None:
         with self.lock:
@@ -987,7 +1299,16 @@ class AgxTui:
             return curses.color_pair(2) | curses.A_BOLD
         return curses.color_pair(1)
 
-    def draw(self, stdscr: Any) -> None:
+    def reset_attr(self, severity: str) -> int:
+        if severity == "exhausted":
+            return curses.color_pair(3) | curses.A_BOLD
+        if severity == "overdue":
+            return curses.color_pair(1) | curses.A_BOLD
+        if severity == "partial":
+            return curses.color_pair(2)
+        return curses.A_DIM
+
+    def draw(self, stdscr: Any, now_dt: datetime.datetime | None = None) -> None:
         stdscr.erase()
         max_y, max_x = stdscr.getmaxyx()
         if max_y < 10 or max_x < 50:
@@ -995,8 +1316,10 @@ class AgxTui:
             stdscr.refresh()
             return
 
-        now_s = time.time()
-        now_dt = datetime.datetime.now(datetime.timezone.utc)
+        now_dt = now_dt or datetime.datetime.now(datetime.timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=datetime.timezone.utc)
+        now_s = now_dt.timestamp()
         usable_cnt = sum(1 for x in self.all_accounts if x.usable)
         stale_cnt = sum(1 for x in self.all_accounts if x.is_stale)
         bad_cnt = sum(1 for x in self.all_accounts if x.is_bad)
@@ -1031,25 +1354,29 @@ class AgxTui:
             safe_addstr(stdscr, y, max_x - rm_w - 1, right_meta, curses.color_pair(4))
         y += 1
 
-        footer_h = 5
+        two_detail_lines = max_y >= 12
+        footer_h = 6 if two_detail_lines else 5
         table_hdr_y = y
         table_top_y = y + 1
         table_h = max(1, max_y - footer_h - table_top_y)
 
-        show_avail = max_x >= 96
-        show_claude = max_x >= 84
-        show_cache = max_x >= 68
-        w_num = 3
-        w_plan = 6
-        w_stat = 12
-        w_g = 11
-        w_c = 11 if show_claude else 0
-        w_live = 5
-        w_avail = 6 if show_avail else 0
-        w_age = 6 if show_cache else 0
-        fixed = w_num + w_plan + w_stat + w_g + w_c + w_live + w_avail + w_age + 9
-        w_name = max(14, min(24, max_x - fixed))
+        layout = compute_table_layout(max_x)
+        show_avail = layout["show_avail"]
+        show_claude = layout["show_claude"]
+        show_reset = layout["show_reset"]
+        show_cache = layout["show_cache"]
+        w_num = layout["w_num"]
+        w_name = layout["w_name"]
+        w_plan = layout["w_plan"]
+        w_stat = layout["w_stat"]
+        w_g = layout["w_g"]
+        w_c = layout["w_c"]
+        w_reset = layout["w_reset"]
+        w_live = layout["w_live"]
+        w_avail = layout["w_avail"]
+        w_age = layout["w_age"]
 
+        reset_hdr = "重置(C)" if self.reset_group == "claude" else "重置(G)"
         hdr_parts = [
             fit_text("#", w_num, "right"),
             fit_text("账号", w_name),
@@ -1059,6 +1386,8 @@ class AgxTui:
         ]
         if show_claude:
             hdr_parts.append(fit_text("Claude5h/周", w_c))
+        if show_reset:
+            hdr_parts.append(fit_text(reset_hdr, w_reset))
         hdr_parts.append(fit_text("LIVE", w_live, "right"))
         if show_avail:
             hdr_parts.append(fit_text("评分", w_avail, "right"))
@@ -1083,13 +1412,9 @@ class AgxTui:
                 ry = table_top_y + row_i
                 is_sel = idx == self.sel_idx
 
-                def fmt_pair(a_val: float | None, b_val: float | None) -> str:
-                    s1 = f"{int(round(a_val))}%" if a_val is not None else "-"
-                    s2 = f"{int(round(b_val))}%" if b_val is not None else "-"
-                    return f"{s1:>4s}/{s2:<4s}"
-
-                g_txt = fmt_pair(r.g5, r.gw)
-                c_txt = fmt_pair(r.c5, r.cw)
+                g_txt = fmt_quota_pair(r.g5, r.gw, r.g5_disabled, r.gw_disabled)
+                c_txt = fmt_quota_pair(r.c5, r.cw, r.c5_disabled, r.cw_disabled)
+                rst_txt, rst_sev = select_primary_reset(r, now_dt, self.reset_group)
                 age_txt = fmt_age(r.usage_mtime, now_s)
                 if r.usage_mtime and (now_s - r.usage_mtime) > 24 * 3600:
                     age_txt += "!"
@@ -1105,6 +1430,8 @@ class AgxTui:
                     ]
                     if show_claude:
                         row_parts.append(fit_text(c_txt, w_c))
+                    if show_reset:
+                        row_parts.append(fit_text(rst_txt, w_reset))
                     row_parts.append(fit_text(str(r.live) if r.live else "-", w_live, "right"))
                     if show_avail:
                         row_parts.append(fit_text(f"{r.avail:.2f}", w_avail, "right"))
@@ -1124,6 +1451,8 @@ class AgxTui:
                     if show_claude:
                         c_min = min([v for v in (r.c5, r.cw) if v is not None], default=None)
                         safe_addstr(stdscr, ry, cx, fit_text(c_txt, w_c), self.pct_attr(c_min)); cx += w_c + 1
+                    if show_reset:
+                        safe_addstr(stdscr, ry, cx, fit_text(rst_txt, w_reset), self.reset_attr(rst_sev)); cx += w_reset + 1
                     live_attr = curses.color_pair(2) if r.live >= 4 else (curses.color_pair(4) if r.live > 0 else curses.A_DIM)
                     safe_addstr(stdscr, ry, cx, fit_text(str(r.live) if r.live else "-", w_live, "right"), live_attr); cx += w_live + 1
                     if show_avail:
@@ -1142,16 +1471,19 @@ class AgxTui:
             lu_str = datetime.datetime.fromtimestamp(cur.last_used).strftime("%m-%d %H:%M") if cur.last_used else "从未"
             d1 = f" 选中: {cur.email}  | 套餐:{cur.plan_raw or '未知'}  | 活跃:{cur.live}  | 上次使用:{lu_str}  | 评分:{cur.avail:.2f}"
             safe_addstr(stdscr, det_y + 1, 0, fit_text(d1, max_x), curses.color_pair(6) | curses.A_BOLD)
-            if cur.is_bad or cur.error_hint:
-                d2 = f" 诊断: {cur.error_hint or cur.status_raw}"
-                safe_addstr(stdscr, det_y + 2, 0, fit_text(d2, max_x), curses.color_pair(3))
-            else:
-                g_rst = f"G5h重置:{fmt_reset(cur.g5_reset, now_dt)}  G周重置:{fmt_reset(cur.gw_reset, now_dt)}"
-                d2 = f" 详情: 状态={cur.status_raw}  | {g_rst}"
-                safe_addstr(stdscr, det_y + 2, 0, fit_text(d2, max_x), curses.A_DIM)
+            detail_lines = format_detail_lines(cur, now_dt, active_group=self.reset_group, two_lines=two_detail_lines)
+            for off, (d_text, d_kind) in enumerate(detail_lines):
+                if d_kind == "error":
+                    d_attr = curses.color_pair(3) | curses.A_BOLD
+                elif d_kind == "active_reset":
+                    d_attr = curses.color_pair(4)
+                else:
+                    d_attr = curses.color_pair(6)
+                safe_addstr(stdscr, det_y + 2 + off, 0, fit_text(d_text, max_x), d_attr)
         else:
             safe_addstr(stdscr, det_y + 1, 0, " 未选中任何账号", curses.A_DIM)
 
+        toast_y = max_y - 2
         with self.lock:
             busy = self.busy
             bmsg = self.busy_msg
@@ -1160,16 +1492,16 @@ class AgxTui:
         if busy:
             ch = SPINNER[self.spinner_i % len(SPINNER)]
             self.spinner_i += 1
-            safe_addstr(stdscr, det_y + 3, 0, fit_text(f" {ch} {bmsg}", max_x), curses.color_pair(4) | curses.A_BOLD)
+            safe_addstr(stdscr, toast_y, 0, fit_text(f" {ch} {bmsg}", max_x), curses.color_pair(4) | curses.A_BOLD)
         elif tmsg:
             attr = curses.color_pair(1) if tok else curses.color_pair(3)
-            safe_addstr(stdscr, det_y + 3, 0, fit_text(f" {'✓' if tok else '✗'} {tmsg}", max_x), attr | curses.A_BOLD)
+            safe_addstr(stdscr, toast_y, 0, fit_text(f" {'✓' if tok else '✗'} {tmsg}", max_x), attr | curses.A_BOLD)
         elif self.search_mode:
-            safe_addstr(stdscr, det_y + 3, 0, fit_text(f" 搜索过滤: {self.search_query}_ （Enter确认 / Esc取消）", max_x), curses.color_pair(4))
+            safe_addstr(stdscr, toast_y, 0, fit_text(f" 搜索过滤: {self.search_query}_ （Enter确认 / Esc取消）", max_x), curses.color_pair(4))
         else:
-            safe_addstr(stdscr, det_y + 3, 0, fit_text(" 提示: 按 r 刷新当前号，R 批量补刷待补刷账号，v 查看/提取验证链接", max_x), curses.A_DIM)
+            safe_addstr(stdscr, toast_y, 0, fit_text(" 提示: 按 r 刷新当前号，R 批量补刷待补刷账号，m 切换重置列(G/C)，v 查看验证链接", max_x), curses.A_DIM)
 
-        help_bar = " ↑↓/jk移动  Enter启动  /搜索  Tab过滤  s排序  r刷当前  R补刷缺失  v验证  l日志  x切状态  p暂停池  q退出"
+        help_bar = " ↑↓/jk移动 Enter启动 /搜索 Tab过滤 s排序 m切组 r刷当前 R补刷 v验证 l日志 x切状态 p暂停池 q退出"
         safe_addstr(stdscr, max_y - 1, 0, fit_text(help_bar, max_x - 1), curses.color_pair(9))
 
         if self.modal:
@@ -1313,6 +1645,10 @@ class AgxTui:
             elif ch in (ord("s"), ord("S")):
                 self.sort_idx = (self.sort_idx + 1) % len(SORTS)
                 self.rebuild_view()
+            elif ch in (ord("m"), ord("M")):
+                self.toggle_reset_group()
+                lbl = "Claude" if self.reset_group == "claude" else "Gemini"
+                self.set_toast(f"重置列已切换为 {lbl} 视角", ok=True, duration=3.0)
             elif ch == ord("r"):
                 cur = self.current_account()
                 if cur:
@@ -1362,23 +1698,26 @@ class AgxTui:
 
 
 def print_snapshot(model: str = "") -> int:
-    items, auto_pick, paused = load_accounts(model)
+    now_dt = datetime.datetime.now(datetime.timezone.utc)
+    items, auto_pick, paused = load_accounts(model, now_dt=now_dt)
     ranked = sort_accounts(items, "avail")
     proxy_ok, proxy_label = check_proxy_alive()
-    now_s = time.time()
+    now_s = now_dt.timestamp()
+    _, gkey = group_of(model)
+    reset_group = "claude" if gkey == "claude" else "gemini"
+    reset_hdr = "重置(C)" if reset_group == "claude" else "重置(G)"
     usable_cnt = sum(1 for x in items if x.usable)
     stale_cnt = sum(1 for x in items if x.is_stale)
     bad_cnt = sum(1 for x in items if x.is_bad)
     print(f"AGX 账号池概览 | 总计:{len(items)} 可用:{usable_cnt} 待补刷:{stale_cnt} 不可用:{bad_cnt} | 首选:{auto_pick} | 代理:{proxy_label}{'✓' if proxy_ok else '✗'}")
     if paused:
         print(f"⚠ PAUSED: {paused}")
-    print(f"{'#':>2} {fit_text('账号', 20)} {fit_text('套餐', 6)} {fit_text('状态', 13)} {fit_text('Gemini5h/周', 11)} {fit_text('Claude5h/周', 11)} {'LIVE':>4} {'评分':>6} {'缓存':>5}")
+    print(f"{'#':>2} {fit_text('账号', 20)} {fit_text('套餐', 6)} {fit_text('状态', 13)} {fit_text('Gemini5h/周', 11)} {fit_text('Claude5h/周', 11)} {fit_text(reset_hdr, 13)} {'LIVE':>4} {'评分':>6} {'缓存':>5}")
     for i, r in enumerate(ranked, 1):
-        def _fp(a_val: float | None, b_val: float | None) -> str:
-            s1 = f"{int(round(a_val))}%" if a_val is not None else "-"
-            s2 = f"{int(round(b_val))}%" if b_val is not None else "-"
-            return f"{s1:>4s}/{s2:<4s}"
-        print(f"{i:2d} {fit_text(r.name, 20)} {fit_text(r.plan_short, 6)} {fit_text(r.status_short, 13)} {fit_text(_fp(r.g5, r.gw), 11)} {fit_text(_fp(r.c5, r.cw), 11)} {r.live:4d} {r.avail:6.2f} {fit_text(fmt_age(r.usage_mtime, now_s), 5, 'right')}")
+        g_txt = fmt_quota_pair(r.g5, r.gw, r.g5_disabled, r.gw_disabled)
+        c_txt = fmt_quota_pair(r.c5, r.cw, r.c5_disabled, r.cw_disabled)
+        rst_txt, _ = select_primary_reset(r, now_dt, reset_group)
+        print(f"{i:2d} {fit_text(r.name, 20)} {fit_text(r.plan_short, 6)} {fit_text(r.status_short, 13)} {fit_text(g_txt, 11)} {fit_text(c_txt, 11)} {fit_text(rst_txt, 13)} {r.live:4d} {r.avail:6.2f} {fit_text(fmt_age(r.usage_mtime, now_s), 5, 'right')}")
     return 0
 
 
