@@ -3448,6 +3448,206 @@ fi
         self.assertIn("CLOUD_CODE_URL=\n", r_after_dis.stdout)
         self.assertIn("ARGS=--keepalive", r_after_dis.stdout)
 
+    def test_statusline_ignores_global_dropin_and_disabled_plugins_strictly(self) -> None:
+        # 1. Global ~/.config/agx/statusline.d and AGYX_STATUSLINE_D must NEVER execute
+        global_dropin = self.real_home / ".config" / "agx" / "statusline.d"
+        global_dropin.mkdir(parents=True)
+        custom_dropin = self.tmp / "custom_statusline_d"
+        custom_dropin.mkdir(parents=True)
+        global_marker = self.tmp / "global_dropin_ran"
+        custom_marker = self.tmp / "custom_dropin_ran"
+        disabled_marker = self.tmp / "disabled_plugin_ran"
+
+        write_executable(
+            global_dropin / "10-global.sh",
+            f"#!/usr/bin/env bash\nprintf 'ran' > {str(global_marker)!r}\nprintf 'GLOBAL_BADGE\\n'\n",
+        )
+        write_executable(
+            custom_dropin / "10-custom.sh",
+            f"#!/usr/bin/env bash\nprintf 'ran' > {str(custom_marker)!r}\nprintf 'CUSTOM_BADGE\\n'\n",
+        )
+
+        # 2. Installed but disabled plugin statusline.d must NEVER execute
+        disabled_plug = self.plugin_dir / "disabled-plug"
+        (disabled_plug / "statusline.d").mkdir(parents=True)
+        write_executable(
+            disabled_plug / "statusline.d" / "10-disabled.sh",
+            f"#!/usr/bin/env bash\nprintf 'ran' > {str(disabled_marker)!r}\nprintf 'DISABLED_BADGE\\n'\n",
+        )
+
+        sl = subprocess.run(
+            ["bash", str(STATUSLINE_SH)],
+            input=json.dumps({"model": {"display_name": "Gemini"}, "workspace": {"current_dir": str(self.tmp)}}),
+            env=self.env({"AGYX_STATUSLINE_D": str(custom_dropin)}),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(sl.returncode, 0, sl.stderr)
+        self.assertIn("Gemini", sl.stdout)
+        self.assertNotIn("GLOBAL_BADGE", sl.stdout)
+        self.assertNotIn("CUSTOM_BADGE", sl.stdout)
+        self.assertNotIn("DISABLED_BADGE", sl.stdout)
+        self.assertFalse(global_marker.exists(), "global ~/.config/agx/statusline.d must not execute")
+        self.assertFalse(custom_marker.exists(), "AGYX_STATUSLINE_D must not execute")
+        self.assertFalse(disabled_marker.exists(), "disabled plugin statusline.d must not execute")
+
+    def test_statusline_hanging_plugin_fails_open_within_timeout(self) -> None:
+        # Hanging plugin (foreground sleep 30) + background child holding stdout open + healthy plugin
+        hang_plug = self.plugin_dir / "01-hang-plug"
+        (hang_plug / "statusline.d").mkdir(parents=True)
+        (hang_plug / ".enabled").write_text("1\n", encoding="utf-8")
+        write_executable(
+            hang_plug / "statusline.d" / "10-hang.sh",
+            "#!/usr/bin/env bash\nsleep 30\nprintf 'SHOULD_NOT_APPEAR\\n'\n",
+        )
+
+        bg_hang_plug = self.plugin_dir / "02-bghang-plug"
+        (bg_hang_plug / "statusline.d").mkdir(parents=True)
+        (bg_hang_plug / ".enabled").write_text("1\n", encoding="utf-8")
+        write_executable(
+            bg_hang_plug / "statusline.d" / "10-bghang.sh",
+            "#!/usr/bin/env bash\nsleep 30 &\nexit 0\n",
+        )
+
+        ok_plug = self.plugin_dir / "03-ok-plug"
+        (ok_plug / "statusline.d").mkdir(parents=True)
+        (ok_plug / ".enabled").write_text("1\n", encoding="utf-8")
+        write_executable(
+            ok_plug / "statusline.d" / "10-ok.sh",
+            "#!/usr/bin/env bash\ncat >/dev/null\nprintf 'OK_AFTER_HANG\\n'\n",
+        )
+
+        t0 = time.monotonic()
+        sl = subprocess.run(
+            ["bash", str(STATUSLINE_SH)],
+            input=json.dumps({"model": {"display_name": "Gemini"}, "workspace": {"current_dir": str(self.tmp)}}),
+            env=self.env(),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(sl.returncode, 0, sl.stderr)
+        self.assertLess(elapsed, 4.5, f"statusline took too long ({elapsed:.2f}s) on hanging plugins")
+        self.assertIn("Gemini", sl.stdout)
+        self.assertIn("OK_AFTER_HANG", sl.stdout)
+        self.assertNotIn("SHOULD_NOT_APPEAR", sl.stdout)
+
+    def test_keepalive_env_precedence_prompt_mode_signals_and_sanitized_marketplace(self) -> None:
+        import re
+        import signal
+
+        candidates = []
+        if os.environ.get("AGX_KEEPALIVE_PLUGIN_DIR"):
+            candidates.append(Path(os.environ["AGX_KEEPALIVE_PLUGIN_DIR"]))
+        for anc in [REPO_ROOT, *REPO_ROOT.parents]:
+            candidates.append(anc / "agx-keepalive")
+        plugin_repo = next((c for c in candidates if (c / "plugin.json").is_file() and (c / "hooks" / "wrap_agy").is_file()), None)
+        if plugin_repo is None:
+            self.skipTest("standalone agx-keepalive sibling repo not present")
+
+        # 1. marketplace.json (and plugin metadata) must use neutral org/project owner with no personal/internal leaks
+        mp_path = plugin_repo / ".claude-plugin" / "marketplace.json"
+        mp_text = mp_path.read_text(encoding="utf-8")
+        mp_data = json.loads(mp_text)
+        owner_name = str((mp_data.get("owner") or {}).get("name") or "")
+        self.assertEqual(owner_name, "agx-plugins")
+        for pat in (r"/home/[a-zA-Z]", r"/Users/[a-zA-Z]", r"@", r"\bdevbox[0-9]+\b"):
+            self.assertIsNone(re.search(pat, mp_text, flags=re.IGNORECASE), f"marketplace.json matched forbidden pattern {pat}")
+
+        keeper_dir = self.tmp / "keeper_prec"
+        extra = {
+            "AGX_KEEPALIVE_DIR": str(keeper_dir),
+            "TEST_STATUSLINE_SH": str(STATUSLINE_SH),
+        }
+
+        self.assertEqual(self.run_agx(["plugin", "install", str(plugin_repo)], extra_env=extra).returncode, 0)
+        self.assertEqual(self.run_agx(["plugin", "enable", "agx-keepalive"], extra_env=extra, timeout=120).returncode, 0)
+
+        # 2. Explicit AGX_KEEPALIVE=1 activates even in -p mode and even when global=off
+        self.assertEqual(self.run_agx(["keeper", "off"], extra_env=extra).returncode, 0)
+        r_env_p = self.run_agx(
+            ["-a", "acct1", "--safe", "-p", "quick"],
+            extra_env={**extra, "AGX_KEEPALIVE": "1"},
+        )
+        self.assertEqual(r_env_p.returncode, 0, r_env_p.stderr)
+        self.assertRegex(r_env_p.stdout, r"CLOUD_CODE_URL=http://127\.0\.0\.1:[0-9]+/[0-9a-f]{32,64}")
+
+        r_env_over_global_off = self.run_agx(
+            ["-a", "acct1", "--safe"],
+            extra_env={**extra, "AGX_KEEPALIVE": "1"},
+        )
+        self.assertEqual(r_env_over_global_off.returncode, 0, r_env_over_global_off.stderr)
+        self.assertRegex(r_env_over_global_off.stdout, r"CLOUD_CODE_URL=http://127\.0\.0\.1:[0-9]+/[0-9a-f]{32,64}")
+
+        # CLI --no-keepalive still beats AGX_KEEPALIVE=1
+        r_cli_off_beats_env = self.run_agx(
+            ["-a", "acct1", "--safe", "--no-keepalive"],
+            extra_env={**extra, "AGX_KEEPALIVE": "1"},
+        )
+        self.assertEqual(r_cli_off_beats_env.returncode, 0, r_cli_off_beats_env.stderr)
+        self.assertIn("CLOUD_CODE_URL=\n", r_cli_off_beats_env.stdout)
+
+        # 3. Explicit AGX_KEEPALIVE=0 overrides global=on; CLI --keepalive beats AGX_KEEPALIVE=0
+        self.assertEqual(self.run_agx(["keeper", "on"], extra_env=extra).returncode, 0)
+        r_env_off_beats_global = self.run_agx(
+            ["-a", "acct1", "--safe"],
+            extra_env={**extra, "AGX_KEEPALIVE": "0"},
+        )
+        self.assertEqual(r_env_off_beats_global.returncode, 0, r_env_off_beats_global.stderr)
+        self.assertIn("CLOUD_CODE_URL=\n", r_env_off_beats_global.stdout)
+
+        r_cli_on_beats_env_off = self.run_agx(
+            ["-a", "acct1", "--safe", "--keepalive", "-p", "quick"],
+            extra_env={**extra, "AGX_KEEPALIVE": "0"},
+        )
+        self.assertEqual(r_cli_on_beats_env_off.returncode, 0, r_cli_on_beats_env_off.stderr)
+        self.assertRegex(r_cli_on_beats_env_off.stdout, r"CLOUD_CODE_URL=http://127\.0\.0\.1:[0-9]+/[0-9a-f]{32,64}")
+
+        # 4. Signal during proxy startup wait exits 143 and MUST NOT fall through to launching agy
+        slow_proxy = self.tmp / "slow_proxy"
+        slow_started = self.tmp / "slow_proxy_started"
+        agy_ran_marker = self.tmp / "agy_should_not_run"
+        write_executable(
+            slow_proxy,
+            f"#!/usr/bin/env bash\nprintf 'started' > {str(slow_started)!r}\nsleep 30\n",
+        )
+        marker_agy = self.tmp / "marker_agy"
+        write_executable(
+            marker_agy,
+            f"#!/usr/bin/env bash\nprintf 'ran' > {str(agy_ran_marker)!r}\n",
+        )
+        wrap_bin = self.plugin_dir / "agx-keepalive" / "hooks" / "wrap_agy"
+        proc = subprocess.Popen(
+            ["bash", str(wrap_bin), str(marker_agy), "ping"],
+            env=self.env(
+                {
+                    **extra,
+                    "AGX_PLUGIN_DIR": str(self.plugin_dir / "agx-keepalive"),
+                    "AGX_KEEPALIVE": "1",
+                    "AGX_KEEPALIVE_BIN": str(slow_proxy),
+                }
+            ),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            for _ in range(40):
+                if slow_started.exists():
+                    break
+                time.sleep(0.05)
+            self.assertTrue(slow_started.exists(), "slow proxy did not start in time")
+            proc.send_signal(signal.SIGTERM)
+            out, err = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 143, f"expected 143 on SIGTERM during startup wait, got {proc.returncode}, stderr={err}")
+            self.assertFalse(agy_ran_marker.exists(), "wrap_agy must not fall through to launching agy after SIGTERM")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

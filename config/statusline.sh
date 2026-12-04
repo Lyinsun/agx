@@ -261,7 +261,29 @@ if [ -n "$cost" ] && awk -v c="$cost" 'BEGIN { exit !(c > 0) }' 2>/dev/null; the
   extras+=("${DIM}\$$(printf '%.2f' "$cost")${R}")
 fi
 
-# 可选插件状态栏片段（仅读取已启用插件的 statusline.d/*.sh 与全局 statusline.d/*.sh；无插件时静默跳过）
+# 可选插件状态栏片段（仅读取已启用插件的 statusline.d/*.sh；零插件时严格零额外执行，单片段 1s 超时 fail-open）
+_sl_run_segment() {
+  local _pd="$1" _sf="$2"
+  if command -v timeout >/dev/null 2>&1; then
+    if [ -n "$input" ]; then
+      AGX_PLUGIN_DIR="$_pd" timeout -k 0.2 1 bash -c 'bash "$1" 2>/dev/null | head -n 1' _ "$_sf" <<<"$input" 2>/dev/null || true
+    else
+      AGX_PLUGIN_DIR="$_pd" timeout -k 0.2 1 bash -c 'bash "$1" </dev/null 2>/dev/null | head -n 1' _ "$_sf" </dev/null 2>/dev/null || true
+    fi
+  elif command -v perl >/dev/null 2>&1; then
+    if [ -n "$input" ]; then
+      AGX_PLUGIN_DIR="$_pd" perl -e 'my $p=fork(); exit 1 if !defined $p; if($p==0){setpgrp(0,0); exec @ARGV or exit 127;} $SIG{ALRM}=sub{kill "TERM",-$p; select(undef,undef,undef,0.1); kill "KILL",-$p; exit 124;}; alarm 1; waitpid($p,0); kill "TERM",-$p; exit($?>>8);' bash -c 'bash "$1" 2>/dev/null | head -n 1' _ "$_sf" <<<"$input" 2>/dev/null || true
+    else
+      AGX_PLUGIN_DIR="$_pd" perl -e 'my $p=fork(); exit 1 if !defined $p; if($p==0){setpgrp(0,0); exec @ARGV or exit 127;} $SIG{ALRM}=sub{kill "TERM",-$p; select(undef,undef,undef,0.1); kill "KILL",-$p; exit 124;}; alarm 1; waitpid($p,0); kill "TERM",-$p; exit($?>>8);' bash -c 'bash "$1" </dev/null 2>/dev/null | head -n 1' _ "$_sf" </dev/null 2>/dev/null || true
+    fi
+  else
+    if [ -n "$input" ]; then
+      AGX_PLUGIN_DIR="$_pd" bash -c 'bash "$1" 2>/dev/null | head -n 1' _ "$_sf" <<<"$input" 2>/dev/null || true
+    else
+      AGX_PLUGIN_DIR="$_pd" bash -c 'bash "$1" </dev/null 2>/dev/null | head -n 1' _ "$_sf" </dev/null 2>/dev/null || true
+    fi
+  fi
+}
 _sl_base_home="${AGYX_REAL_HOME:-${user_home:-$HOME}}"
 _sl_pdir="${AGYX_PLUGIN_DIR:-${_sl_base_home}/.config/agx/plugins}"
 if [ -d "$_sl_pdir" ]; then
@@ -271,17 +293,9 @@ if [ -d "$_sl_pdir" ]; then
     [[ "$_pn" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || continue
     for _sf in "$_pd/statusline.d"/*.sh; do
       [ -f "$_sf" ] && [ -r "$_sf" ] || continue
-      _seg=$(printf '%s' "$input" | AGX_PLUGIN_DIR="$_pd" bash "$_sf" 2>/dev/null | head -n 1 || true)
+      _seg=$(_sl_run_segment "$_pd" "$_sf")
       [ -n "$_seg" ] && extras+=("$_seg")
     done
-  done
-fi
-_sl_dropin="${AGYX_STATUSLINE_D:-${_sl_base_home}/.config/agx/statusline.d}"
-if [ -d "$_sl_dropin" ]; then
-  for _sf in "$_sl_dropin"/*.sh; do
-    [ -f "$_sf" ] && [ -r "$_sf" ] || continue
-    _seg=$(printf '%s' "$input" | bash "$_sf" 2>/dev/null | head -n 1 || true)
-    [ -n "$_seg" ] && extras+=("$_seg")
   done
 fi
 
