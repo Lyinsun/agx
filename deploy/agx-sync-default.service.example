@@ -1,0 +1,18 @@
+[Unit]
+Description=agx sync-default: keep host default agy OAuth token on a healthy Ultra/Pro account
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Default policy: Ultra first, fallback to Pro, never Free/unknown.
+# Healthy accounts in the highest available tier stay untouched (sticky no-op).
+# Accounts requiring custom patched binaries via AGYX_AGY_RESOLVER are skipped automatically.
+# When no eligible account exists, exits non-zero without touching the existing default token.
+ExecStart=%h/.local/bin/agx sync-default --prefer-plan ultra,pro --allow-plans ultra,pro --min-pct 10
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Optional overrides (prefer configuring global defaults in ~/.config/agx/config.env):
+# Environment=AGYX_REFRESH_MIN=30
+# Environment=AGYX_DEFAULT_CLI_DIR=%h/.gemini/antigravity-cli
+
+[Install]
+WantedBy=default.target

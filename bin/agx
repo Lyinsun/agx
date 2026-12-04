@@ -33,7 +33,7 @@
 #                                               --exclude-plan 排除指定套餐，或设 AGYX_ALLOW_FREE=0 禁止落到 Free（未知套餐默认 fail-closed），CLI 可用 --allow-free 覆写）
 #   agyx handoff <会话ID> [目标账号] [--from 源账号] [--prefer-plan ...] [--allow-plans ...] [--exclude-plan ...] [--allow-free] [--no-run] [agy 参数…]
 #                                               将会话数据库与 brain 无损复制到下一个可用号并续跑（选号选项须置于透传 agy 参数之前）
-#   AGYX_MIN_PCT（默认 2）：某组额度任一窗口剩余 ≤ 这个百分比且没到重置时间，就当作用尽
+#   AGYX_MIN_PCT（默认 2）：某组额度任一窗口剩余 < 这个百分比且没到重置时间，就当作用尽
 #   AGYX_COOLDOWN_MIN（默认 15）：触发 429/额度耗尽后的短冷却分钟数，防 /usage 滞后复选；设 0 关闭
 #   AGYX_PICK_STRATEGY（默认 spread，可选 order）：spread 按 (套餐权重×剩余额度)/(1+活跃会话数) + LRU 轮转；order 按固定顺序
 #   AGYX_PREFER_PLAN：可选逗号分隔的有序优先套餐（如 pro 或 ultra,pro）；留空/none/auto 为无偏好全池加权轮转（Ultra 权重 20、Pro 权重 1）；CLI --prefer-plan 覆盖
@@ -46,6 +46,11 @@
 #   agyx mark 名字 <429|exhausted|bad|ok> [模型|组|原因]
 #   agyx mark --pool-pause [原因] | _pool paused [原因]
 #                                               原子写盘标记账号 429/耗尽冷却、隔离 bad（绝不暂停整池）、恢复 ok，或显式触发整池熔断写入 PAUSED（供外部调度器调用）
+#   agyx sync-default [--prefer-plan ultra,pro] [--allow-plans ultra,pro] [--exclude-plan <csv>] [--allow-free]
+#                     [--model gemini] [--min-pct 10] [--allow-custom-resolver] [--no-refresh] [--dry-run] [--force] [--json]
+#                                               巡检并按需原子同步宿主机默认 agy 登录文件（默认 Ultra 优先→Pro 兜底→禁 Free/未知；
+#                                               AGYX_AGY_RESOLVER 严格 fail-closed 排除不兼容或异常账号；keep 路径目标目录零写盘，
+#                                               号池缓存新鲜或指定 --no-refresh/--dry-run 时号池与目标目录均严格零写盘；不打印任何 token 明文）
 #   AGYX_PROXY：默认 keep（沿用当前 shell 代理）；可设为 http://127.0.0.1:7890 等固定出口，或写入 ~/.config/agx/config.env
 # 选号规则（auto）：默认 spread 按 (套餐权重×剩余额度)/(1+活跃会话数) + LRU 动态轮转（设为 order 时按固定顺序用尽再换）；
 #   并发默认不限；要限时设 AGYX_PER_ACCOUNT=N，占满就等，不换号。
@@ -129,20 +134,20 @@ umask 077
 # 只读命令（resolve-agy / --help / --version / ls / pick 无刷新等）不提前建目录；写盘命令按需调用 ensure_pool_dir
 ensure_pool_dir() { mkdir -p "$ACC"; }
 
-# 同目录临时文件 + mv 原子替换写入单文件，写失败或目标为目录时清理临时文件并返回非 0
+# 同目录临时文件 + mv 原子替换写入单文件，写失败或目标为目录/符号链接时清理临时文件并返回非 0
 atomic_write_file() {
 	local dst="$1" content="$2" dir base tmp
-	if [ -d "$dst" ]; then
+	if [ -L "$dst" ] || [ -d "$dst" ]; then
 		return 1
 	fi
 	dir=$(dirname "$dst")
 	base=$(basename "$dst")
-	tmp=$(mktemp "$dir/.${base}.tmp.XXXXXX") || return 1
+	tmp=$(umask 077 && mktemp "$dir/.${base}.tmp.XXXXXX") || return 1
 	if ! printf '%s\n' "$content" > "$tmp"; then
 		rm -f "$tmp" 2>/dev/null || true
 		return 1
 	fi
-	if [ -d "$dst" ]; then
+	if [ -L "$dst" ] || [ -d "$dst" ]; then
 		rm -f "$tmp" 2>/dev/null || true
 		return 1
 	fi
@@ -150,7 +155,34 @@ atomic_write_file() {
 		rm -f "$tmp" 2>/dev/null || true
 		return 1
 	fi
-	if [ ! -f "$dst" ] || [ -d "$dst" ]; then
+	if [ -L "$dst" ] || [ ! -f "$dst" ] || [ -d "$dst" ]; then
+		rm -f "$tmp" "$dst/$(basename "$tmp")" 2>/dev/null || true
+		return 1
+	fi
+	return 0
+}
+
+# 同目录临时文件 umask 077 + chmod 600 + 原始字节复制 + mv 原子替换（绝不经由 shell 变量或输出接触内容，防目录与符号链接目标）
+atomic_copy_file_0600() {
+	local src="$1" dst="$2" dir base tmp
+	[ ! -L "$src" ] && [ -f "$src" ] && [ ! -d "$src" ] || return 1
+	[ ! -L "$dst" ] && [ ! -d "$dst" ] || return 1
+	dir=$(dirname "$dst")
+	base=$(basename "$dst")
+	tmp=$(umask 077 && mktemp "$dir/.${base}.tmp.XXXXXX") || return 1
+	if ! chmod 600 "$tmp" || ! cat "$src" > "$tmp" || ! chmod 600 "$tmp"; then
+		rm -f "$tmp" 2>/dev/null || true
+		return 1
+	fi
+	if [ -L "$dst" ] || [ -d "$dst" ]; then
+		rm -f "$tmp" 2>/dev/null || true
+		return 1
+	fi
+	if ! mv -f "$tmp" "$dst"; then
+		rm -f "$tmp" 2>/dev/null || true
+		return 1
+	fi
+	if [ -L "$dst" ] || [ ! -f "$dst" ] || [ -d "$dst" ]; then
 		rm -f "$tmp" "$dst/$(basename "$tmp")" 2>/dev/null || true
 		return 1
 	fi
@@ -692,7 +724,7 @@ status_blocks_model() {
 	[ "$(group_key "$(group_of "$model")")" = "$sg" ]
 }
 
-# usage.tsv 里该组任一窗口剩 0% 且重置时间未到 → 用尽
+# usage.tsv 里该组任一窗口剩余低于 AGYX_MIN_PCT 且重置时间未到 → 用尽
 quota_left() {
 	local a="$1" g="$2" f="$ACC/$1/usage.tsv"
 	[ -f "$f" ] || return 0
@@ -709,7 +741,7 @@ for line in open(f, encoding="utf-8"):
         reset = datetime.datetime.fromisoformat(p[3].replace("Z", "+00:00"))
     except ValueError:
         continue
-    if pct <= minpct and reset > now:
+    if pct < minpct and reset > now:
         sys.exit(1)
 sys.exit(0)
 PY
@@ -1077,7 +1109,7 @@ def quota_score(d: Path) -> tuple[float, bool]:
                 vals.append(1.0)
             else:
                 vals.append(max(0.0, min(1.0, pct / 100.0)))
-                if pct <= min_pct:
+                if pct < min_pct:
                     exhausted = True
     except OSError:
         return 0.5, True
@@ -2690,9 +2722,691 @@ EOF
 	esac
 }
 
+# ---------- 宿主机默认 agy 登录文件巡检与原子兜底同步（sync-default） ----------
+_sync_default_emit_json() {
+	python3 -I - "$@" <<'PY'
+import json, sys
+action = sys.argv[1]
+dry_run = sys.argv[2] == "1"
+forced = sys.argv[3] == "1"
+changed = sys.argv[4] == "1"
+current = sys.argv[5] or None
+target = sys.argv[6] or None
+cur_plan = sys.argv[7] or None
+tgt_plan = sys.argv[8] or None
+group = sys.argv[9]
+model = sys.argv[10]
+min_pct_f = float(sys.argv[11])
+min_pct = int(min_pct_f) if min_pct_f.is_integer() else min_pct_f
+prefer_csv = sys.argv[12]
+allow_csv = sys.argv[13]
+excl_csv = sys.argv[14]
+resolver_excl_csv = sys.argv[15]
+target_dir = sys.argv[16]
+backup_path = sys.argv[17] or None
+reason = sys.argv[18]
+payload = {
+    "action": action,
+    "dry_run": dry_run,
+    "forced": forced,
+    "changed": changed,
+    "current": current,
+    "target": target,
+    "current_plan": cur_plan,
+    "target_plan": tgt_plan,
+    "group": group,
+    "model": model,
+    "min_pct": min_pct,
+    "prefer_plan": [x for x in prefer_csv.split(",") if x],
+    "allow_plans": [x for x in allow_csv.split(",") if x],
+    "exclude_plans": [x for x in excl_csv.split(",") if x],
+    "excluded_resolver": [x for x in resolver_excl_csv.split(",") if x],
+    "target_dir": target_dir,
+    "backup_path": backup_path,
+    "reason": reason,
+}
+print(json.dumps(payload, ensure_ascii=False))
+PY
+}
+
+cmd_sync_default() {
+	local prefer_plan="${AGYX_SYNC_DEFAULT_PREFER_PLAN:-ultra,pro}"
+	local allow_plans="${AGYX_SYNC_DEFAULT_ALLOW_PLANS:-ultra,pro}"
+	local excl_plans="${AGYX_SYNC_DEFAULT_EXCLUDE_PLANS:-}"
+	local allow_free=0 cli_allow_set=0 cli_excl_set=0 cli_allow_free_set=0 _v=""
+	local model="${AGYX_SYNC_DEFAULT_MODEL:-gemini}"
+	local min_pct="${AGYX_SYNC_DEFAULT_MIN_PCT:-10}"
+	local target_dir="${AGYX_DEFAULT_CLI_DIR:-$REAL_HOME/.gemini/antigravity-cli}"
+	local allow_custom_resolver=0 no_refresh=0 dry_run=0 force=0 json_out=0
+
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--prefer-plan)
+				[ $# -ge 2 ] || die "--prefer-plan 缺少参数（清空偏好请传 --prefer-plan \"\" 或 --prefer-plan none）"
+				validate_plan_opt_val "--prefer-plan" "$2" 1
+				prefer_plan="$2"; shift 2 ;;
+			--prefer-plan=*)
+				_v="${1#*=}"
+				validate_plan_opt_val "--prefer-plan" "$_v" 1
+				prefer_plan="$_v"; shift ;;
+			--allow-plan|--allow-plans)
+				[ $# -ge 2 ] || die "$1 缺少参数"
+				validate_plan_opt_val "$1" "$2" 0
+				_v="$2"
+				if [ "$cli_allow_set" -eq 0 ]; then allow_plans="$_v"; cli_allow_set=1; else allow_plans="${allow_plans:+${allow_plans},}$_v"; fi
+				shift 2 ;;
+			--allow-plan=*|--allow-plans=*)
+				_v="${1#*=}"
+				validate_plan_opt_val "${1%%=*}" "$_v" 0
+				if [ "$cli_allow_set" -eq 0 ]; then allow_plans="$_v"; cli_allow_set=1; else allow_plans="${allow_plans:+${allow_plans},}$_v"; fi
+				shift ;;
+			--exclude-plan|--exclude-plans)
+				[ $# -ge 2 ] || die "$1 缺少参数"
+				validate_plan_opt_val "$1" "$2" 0
+				_v="$2"
+				if [ "$cli_excl_set" -eq 0 ]; then excl_plans="$_v"; cli_excl_set=1; else excl_plans="${excl_plans:+${excl_plans},}$_v"; fi
+				shift 2 ;;
+			--exclude-plan=*|--exclude-plans=*)
+				_v="${1#*=}"
+				validate_plan_opt_val "${1%%=*}" "$_v" 0
+				if [ "$cli_excl_set" -eq 0 ]; then excl_plans="$_v"; cli_excl_set=1; else excl_plans="${excl_plans:+${excl_plans},}$_v"; fi
+				shift ;;
+			--allow-free)
+				allow_free=1
+				cli_allow_free_set=1
+				excl_plans=$(remove_from_csv "$(normalize_plan_csv "$excl_plans" 0)" "free")
+				shift ;;
+			--model)
+				[ $# -ge 2 ] || die "--model 缺少模型名"
+				case "$2" in ""|-*) die "--model 缺少模型名" ;; esac
+				model="$2"; shift 2 ;;
+			--model=*)
+				_v="${1#*=}"
+				case "$_v" in ""|-*) die "--model 缺少模型名" ;; esac
+				model="$_v"; shift ;;
+			--min-pct)
+				[ $# -ge 2 ] || die "--min-pct 缺少百分比阈值（0-100）"
+				case "$2" in ""|-*) die "--min-pct 参数无效：$2（须为 0-100 的十进制数值）" ;; esac
+				min_pct="$2"; shift 2 ;;
+			--min-pct=*)
+				_v="${1#*=}"
+				case "$_v" in ""|-*) die "--min-pct 参数无效：$_v（须为 0-100 的十进制数值）" ;; esac
+				min_pct="$_v"; shift ;;
+			--target-dir)
+				[ $# -ge 2 ] || die "--target-dir 缺少目录路径"
+				case "$2" in ""|-*) die "--target-dir 缺少目录路径" ;; esac
+				target_dir="$2"; shift 2 ;;
+			--target-dir=*)
+				_v="${1#*=}"
+				[ -n "$_v" ] || die "--target-dir 缺少目录路径"
+				target_dir="$_v"; shift ;;
+			--allow-custom-resolver) allow_custom_resolver=1; shift ;;
+			--no-refresh) no_refresh=1; shift ;;
+			-n|--dry-run) dry_run=1; shift ;;
+			-f|--force) force=1; shift ;;
+			--json) json_out=1; shift ;;
+			-h|--help)
+				cat <<'EOF'
+用法：agyx sync-default [选项]
+  巡检并按需原子同步宿主机默认 agy 登录文件（默认目录：$AGYX_DEFAULT_CLI_DIR 或 ~/.gemini/antigravity-cli），
+  保护依赖宿主机默认 agy 的外部工具（如 Orca / 定时任务 / botmux）。
+
+选项：
+  --prefer-plan <csv>       有序多档优先套餐（默认：ultra,pro；空串 ""/none/auto 取消偏好）
+  --allow-plans <csv>       套餐白名单（默认：ultra,pro；仅允许已明确识别的列表内套餐，自动排除 free 与未知套餐）
+  --exclude-plan <csv>      排除指定套餐（如 pro 或 free,unknown）
+  --allow-free              显式允许 Free 账号兜底（默认禁用）
+  --model <模型|组>          检查的目标模型或组（默认：gemini）
+  --min-pct <N>             最低健康余量百分比阈值（默认：10；须为 0-100 十进制数值；低于该值触发切换，>= 该值视为健康）
+  --target-dir <目录>       覆盖目标目录（默认 $AGYX_DEFAULT_CLI_DIR 或 ~/.gemini/antigravity-cli）
+  --allow-custom-resolver   允许切入依赖非默认专用补丁二进制的账号（默认严格 fail-closed 排除，防宿主机默认 agy 报 UNSUPPORTED_LOCATION）
+  --no-refresh              跳过号池过期缓存刷新，仅按现有本地缓存判定（keep 时号池目录与目标目录均严格零写盘）
+  -n, --dry-run             仅演练判定并打印拟执行动作，严格零写盘（不建目录、不改文件、不写备份、不刷新号池）
+  -f, --force               跳过粘性防抖，强制同步为当前最优候选账号
+  --json                    以单行 JSON 输出结构化判定结果（绝不含任何 token 内容）
+EOF
+				return 0 ;;
+			*) die "未知参数：$1（运行 agyx sync-default --help 查看用法）" ;;
+		esac
+	done
+
+	# 严格校验 --min-pct 为合法十进制数值（0..100，拒绝科学计数法、负数、>100 与非数字），在任何磁盘读写之前完成
+	if ! python3 -I - "$min_pct" <<'PY' >/dev/null 2>&1
+import re, sys
+raw = sys.argv[1]
+if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", raw):
+    sys.exit(1)
+v = float(raw)
+if v < 0.0 or v > 100.0:
+    sys.exit(1)
+PY
+	then
+		die "--min-pct 参数无效：$min_pct（须为 0-100 的十进制数值）"
+	fi
+
+	prefer_plan=$(normalize_plan_csv "$prefer_plan" 1)
+	allow_plans=$(normalize_plan_csv "$allow_plans" 0)
+	local norm_excl_raw; norm_excl_raw=$(normalize_plan_csv "$excl_plans" 0)
+	if [ "$cli_allow_free_set" -eq 1 ] && [ "$cli_allow_set" -eq 0 ] && [ -n "$allow_plans" ]; then
+		if ! has_csv_item "$norm_excl_raw" "free" && ! has_csv_item "$allow_plans" "free"; then
+			allow_plans="${allow_plans},free"
+		fi
+	elif [ "$cli_allow_set" -eq 1 ] && has_csv_item "$allow_plans" "free" && ! has_csv_item "$norm_excl_raw" "free"; then
+		allow_free=1
+	fi
+	excl_plans=$(finalize_exclude_plans "$excl_plans" "$allow_free")
+
+	local gname gkey
+	gname=$(group_of "$model")
+	gkey=$(group_key "$gname")
+
+	local target_token="$target_dir/antigravity-oauth-token"
+	local target_bak="$target_dir/antigravity-oauth-token.bak"
+	local target_meta="$target_dir/.agx-default-account"
+	local prefix=""
+	[ "$dry_run" -eq 1 ] && prefix="[dry-run] "
+
+	# 读取哈希或执行任何操作前，严格拒绝 token / .bak / .agx-default-account 路径上的任何符号链接（含正常/悬空/目录软链）
+	local _chk_p=""
+	for _chk_p in "$target_token" "$target_bak" "$target_meta"; do
+		if [ -L "$_chk_p" ]; then
+			local link_err="目标路径为符号链接，拒绝读取或覆盖：$_chk_p"
+			if [ "$json_out" -eq 1 ]; then
+				_sync_default_emit_json "error" "$dry_run" "$force" 0 "" "" "" "" "$gkey" "$model" "$min_pct" "$prefer_plan" "$allow_plans" "$excl_plans" "" "$target_dir" "" "$link_err"
+			else
+				say "$link_err"
+			fi
+			return 1
+		fi
+	done
+
+	if [ -f "$ROOT/PAUSED" ]; then
+		local pause_msg; pause_msg="账号池已暂停：$(cat "$ROOT/PAUSED" 2>/dev/null || true)，保留现有默认登录文件未改动"
+		if [ "$json_out" -eq 1 ]; then
+			_sync_default_emit_json "error" "$dry_run" "$force" 0 "" "" "" "" "$gkey" "$model" "$min_pct" "$prefer_plan" "$allow_plans" "$excl_plans" "" "$target_dir" "" "$pause_msg"
+		else
+			say "$pause_msg"
+		fi
+		return 1
+	fi
+
+	# 宿主机默认 agy（用于对比 AGYX_AGY_RESOLVER 是否返回专用补丁二进制）
+	local default_agy="${AGYX_AGY_BIN:-${AGYX_AGY:-$AGY}}"
+	local resolver="${AGYX_AGY_RESOLVER:-}"
+	local all_accts; all_accts=$(list_accounts)
+
+	# 只读检测：1) 通过 SHA-256 哈希反查当前默认账号（绝不输出任何 token 字节，且拒绝任何符号链接）；2) 逐号严格 fail-closed 校验 resolver 兼容性
+	local inspect_out=""
+	inspect_out=$(python3 -I - "$ACC" "$target_token" "$target_bak" "$target_meta" "$default_agy" "$resolver" "$allow_custom_resolver" "$all_accts" <<'PY'
+import hashlib, os, shutil, subprocess, sys
+from pathlib import Path
+
+acc_dir = Path(sys.argv[1])
+target_token = Path(sys.argv[2])
+target_bak = Path(sys.argv[3])
+target_meta = Path(sys.argv[4])
+default_agy = sys.argv[5]
+resolver = sys.argv[6]
+allow_custom = sys.argv[7] == "1"
+all_accts = [ln.strip() for ln in sys.argv[8].splitlines() if ln.strip()]
+
+def norm_bin(p: str) -> str:
+    p = (p or "").strip()
+    if not p:
+        return ""
+    if "/" not in p:
+        w = shutil.which(p)
+        if w:
+            p = w
+    return os.path.realpath(p)
+
+symlink_hit = ""
+for p in (target_token, target_bak, target_meta):
+    if os.path.islink(p):
+        symlink_hit = str(p)
+        break
+
+target_is_dir = (not symlink_hit) and target_token.is_dir()
+marker_acct = ""
+if not symlink_hit and not os.path.islink(target_meta) and target_meta.is_file():
+    try:
+        for ln in target_meta.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = ln.strip()
+            if not s or s.startswith("#"):
+                continue
+            if s.startswith("account="):
+                marker_acct = s.split("=", 1)[1].strip()
+                break
+            marker_acct = s
+            break
+    except OSError:
+        pass
+
+current = ""
+if not symlink_hit and not target_is_dir and not os.path.islink(target_token) and target_token.is_file():
+    try:
+        tgt_hash = hashlib.sha256(target_token.read_bytes()).hexdigest()
+    except OSError:
+        tgt_hash = ""
+    if tgt_hash:
+        matches = []
+        for a in all_accts:
+            tp = acc_dir / a / "home" / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+            if os.path.islink(tp) or not tp.is_file():
+                continue
+            try:
+                if hashlib.sha256(tp.read_bytes()).hexdigest() == tgt_hash:
+                    matches.append(a)
+            except OSError:
+                continue
+        if marker_acct and marker_acct in matches:
+            current = marker_acct
+        elif matches:
+            current = matches[0]
+
+res_excl = []
+res_notes = []
+if not symlink_hit and not allow_custom and resolver:
+    if not os.path.isfile(resolver) or not os.access(resolver, os.X_OK):
+        r_err = "resolver 不存在或非普通文件" if not os.path.isfile(resolver) else "resolver 不可执行"
+        for a in all_accts:
+            res_excl.append(a)
+            res_notes.append(f"{a} ({r_err})")
+    else:
+        norm_def = norm_bin(default_agy)
+        for a in all_accts:
+            try:
+                cp = subprocess.run([resolver, a, default_agy], capture_output=True, text=True, timeout=10)
+            except Exception as exc:
+                res_excl.append(a)
+                res_notes.append(f"{a} (resolver 异常: {type(exc).__name__})")
+                continue
+            if cp.returncode != 0:
+                res_excl.append(a)
+                res_notes.append(f"{a} (resolver 退出码 {cp.returncode})")
+                continue
+            out_path = ""
+            for ln in cp.stdout.splitlines():
+                if ln.strip():
+                    out_path = ln.strip()
+                    break
+            if not out_path:
+                res_excl.append(a)
+                res_notes.append(f"{a} (resolver 输出为空)")
+                continue
+            norm_out = norm_bin(out_path)
+            if not norm_def or not norm_out or norm_out != norm_def:
+                res_excl.append(a)
+                res_notes.append(f"{a} ({os.path.basename(out_path)} != {os.path.basename(default_agy)})")
+
+print(symlink_hit)
+print("1" if target_is_dir else "0")
+print(current)
+print(",".join(res_excl))
+print("; ".join(res_notes))
+PY
+	) || die "检测当前默认账号或 resolver 兼容性失败"
+
+	local symlink_hit="" target_is_dir="" current="" res_excl_csv="" res_notes=""
+	{
+		IFS= read -r symlink_hit
+		IFS= read -r target_is_dir
+		IFS= read -r current
+		IFS= read -r res_excl_csv
+		IFS= read -r res_notes
+	} <<< "$inspect_out"
+
+	if [ -n "$symlink_hit" ]; then
+		local link_err2="目标路径为符号链接，拒绝读取或覆盖：$symlink_hit"
+		if [ "$json_out" -eq 1 ]; then
+			_sync_default_emit_json "error" "$dry_run" "$force" 0 "" "" "" "" "$gkey" "$model" "$min_pct" "$prefer_plan" "$allow_plans" "$excl_plans" "$res_excl_csv" "$target_dir" "" "$link_err2"
+		else
+			say "$link_err2"
+		fi
+		return 1
+	fi
+
+	if [ "$target_is_dir" = "1" ]; then
+		local dir_err="目标登录文件路径是目录，拒绝覆盖：$target_token"
+		if [ "$json_out" -eq 1 ]; then
+			_sync_default_emit_json "error" "$dry_run" "$force" 0 "" "" "" "" "$gkey" "$model" "$min_pct" "$prefer_plan" "$allow_plans" "$excl_plans" "$res_excl_csv" "$target_dir" "" "$dir_err"
+		else
+			say "$dir_err"
+		fi
+		return 1
+	fi
+
+	if [ -n "$res_excl_csv" ] && [ "$json_out" -eq 0 ]; then
+		say "已自动排除未通过 AGYX_AGY_RESOLVER 兼容性校验的账号（宿主机默认 agy 不走 AGYX_AGY_RESOLVER；加 --allow-custom-resolver 可覆写）：$res_notes"
+	fi
+
+	local eff_refresh_min="${AGYX_REFRESH_MIN:-30}"
+	if [ "$dry_run" -eq 1 ] || [ "$no_refresh" -eq 1 ]; then
+		eff_refresh_min=0
+	fi
+	if ! [[ "$eff_refresh_min" =~ ^[0-9]+$ ]]; then
+		eff_refresh_min=0
+	fi
+
+	local eff_excl_accts="${AGYX_EXCLUDE_ACCOUNTS:-}"
+	if [ -n "$res_excl_csv" ]; then
+		eff_excl_accts="${eff_excl_accts:+${eff_excl_accts},}${res_excl_csv}"
+	fi
+
+	# 非 dry-run 且开启缓存刷新时，若当前账号兼容且未被排除，先复核其过期缓存防基于陈旧数据误保号；
+	# 始终显式透传 sync-default 自身解析后的 min_pct，绝不被宿主机环境 AGYX_MIN_PCT 静默覆盖。
+	if [ "$dry_run" -eq 0 ] && [ "$eff_refresh_min" -gt 0 ] && [ -n "$current" ]; then
+		if ! AGYX_EXCLUDE_ACCOUNTS="$eff_excl_accts" is_excluded "$current"; then
+			AGYX_EXCLUDE_ACCOUNTS="$eff_excl_accts" AGYX_MIN_PCT="$min_pct" AGYX_QUIET=1 \
+				_try_pick_one "$current" "$model" "$eff_refresh_min" "$allow_plans" "$excl_plans" >/dev/null 2>&1 || true
+			if [ -f "$ROOT/PAUSED" ]; then
+				local pause_msg2; pause_msg2="刷新期间检测到整池暂停：$(cat "$ROOT/PAUSED" 2>/dev/null || true)，保留现有默认登录文件未改动"
+				if [ "$json_out" -eq 1 ]; then
+					_sync_default_emit_json "error" "$dry_run" "$force" 0 "$current" "" "$(plan_short "$current")" "" "$gkey" "$model" "$min_pct" "$prefer_plan" "$allow_plans" "$excl_plans" "$res_excl_csv" "$target_dir" "" "$pause_msg2"
+				else
+					say "$pause_msg2"
+				fi
+				return 1
+			fi
+		fi
+	fi
+
+	# 复用 T17 cmd_pick 按严格分档 + 白名单/禁 Free + 排除不兼容 resolver 选出最优候选；显式透传 AGYX_MIN_PCT="$min_pct"
+	local best=""
+	best=$(AGYX_EXCLUDE_ACCOUNTS="$eff_excl_accts" \
+		AGYX_PREFER_PLAN="$prefer_plan" \
+		AGYX_ALLOW_PLANS="$allow_plans" \
+		AGYX_EXCLUDE_PLANS="$excl_plans" \
+		AGYX_ALLOW_FREE="$allow_free" \
+		AGYX_MIN_PCT="$min_pct" \
+		AGYX_REFRESH_MIN="$eff_refresh_min" \
+		AGYX_QUIET=1 \
+		cmd_pick "$model" 2>/dev/null) || best=""
+
+	if [ -f "$ROOT/PAUSED" ]; then
+		local pause_msg3; pause_msg3="选号期间检测到整池暂停：$(cat "$ROOT/PAUSED" 2>/dev/null || true)，保留现有默认登录文件未改动"
+		if [ "$json_out" -eq 1 ]; then
+			_sync_default_emit_json "error" "$dry_run" "$force" 0 "$current" "" "${current:+$(plan_short "$current")}" "" "$gkey" "$model" "$min_pct" "$prefer_plan" "$allow_plans" "$excl_plans" "$res_excl_csv" "$target_dir" "" "$pause_msg3"
+		else
+			say "$pause_msg3"
+		fi
+		return 1
+	fi
+
+	local cur_plan=""
+	[ -n "$current" ] && cur_plan=$(plan_short "$current")
+
+	if [ -z "$best" ]; then
+		local no_cand_reason="无可用合规兼容账号（allow=[${allow_plans:-all}]${excl_plans:+ exclude=[${excl_plans}]}${prefer_plan:+ prefer=[${prefer_plan}]} min_pct=${min_pct}%${res_excl_csv:+ resolver_excluded=[${res_excl_csv}]}），保留现有默认登录文件未改动"
+		if [ "$json_out" -eq 1 ]; then
+			_sync_default_emit_json "no-candidate" "$dry_run" "$force" 0 "$current" "" "$cur_plan" "" "$gkey" "$model" "$min_pct" "$prefer_plan" "$allow_plans" "$excl_plans" "$res_excl_csv" "$target_dir" "" "$no_cand_reason"
+		else
+			printf '%sno-candidate (%s) - %s\n' "$prefix" "${current:-unknown}" "$no_cand_reason"
+			say "$no_cand_reason"
+		fi
+		return 1
+	fi
+
+	local best_plan; best_plan=$(plan_short "$best")
+
+	# 粘性防抖与掉档恢复判定（纯只读，统一使用 pct < min_pct 判定低余量）
+	local dec_out=""
+	dec_out=$(python3 -I - "$ACC" "$current" "$best" "$model" "$gname" "$gkey" "$prefer_plan" "$allow_plans" "$excl_plans" "$min_pct" "${COOLDOWN_MIN:-15}" "${AGYX_EXCLUDE_ACCOUNTS:-}" "$res_excl_csv" "$force" <<'PY'
+import datetime, re, sys
+from pathlib import Path
+
+acc_dir = Path(sys.argv[1])
+current = sys.argv[2]
+best = sys.argv[3]
+model = sys.argv[4]
+gname = sys.argv[5]
+gkey = sys.argv[6]
+prefer_csv = sys.argv[7]
+allow_csv = sys.argv[8]
+excl_csv = sys.argv[9]
+min_pct_val = float(sys.argv[10])
+min_pct_disp = sys.argv[10]
+cooldown_min = int(float(sys.argv[11] or 0))
+user_excl = {x.strip() for x in sys.argv[12].split(",") if x.strip()}
+res_excl = {x.strip() for x in sys.argv[13].split(",") if x.strip()}
+forced = sys.argv[14] == "1"
+
+prefs = [x.strip().lower() for x in prefer_csv.split(",") if x.strip()]
+allows = [x.strip().lower() for x in allow_csv.split(",") if x.strip()]
+excls = [x.strip().lower() for x in excl_csv.split(",") if x.strip()]
+now_dt = datetime.datetime.now(datetime.timezone.utc)
+now_ts = int(now_dt.timestamp())
+
+def read_first_line(p: Path) -> str:
+    try:
+        return p.read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip()
+    except Exception:
+        return ""
+
+def plan_bucket(plan_raw: str) -> str:
+    tokens = re.findall(r"[a-z0-9]+", plan_raw.lower())
+    if not tokens:
+        return "-"
+    buckets = set()
+    for t in tokens:
+        if t == "ultra": buckets.add("Ultra")
+        elif t == "pro": buckets.add("Pro")
+        elif t == "plus": buckets.add("Plus")
+        elif t == "enterprise": buckets.add("Ent")
+        elif t in ("team", "business"): buckets.add("Team")
+        elif t in ("free", "standard", "starter", "trial"): buckets.add("Free")
+    return next(iter(buckets)) if len(buckets) == 1 else "-"
+
+def item_matches(pshort: str, item: str) -> bool:
+    if item in ("unknown", "-"):
+        return pshort == "-"
+    if pshort == "-":
+        return False
+    if item == pshort.lower():
+        return True
+    ib = plan_bucket(item)
+    return ib != "-" and ib == pshort
+
+def tier_of(pshort: str) -> int:
+    if not prefs:
+        return 0
+    for i, item in enumerate(prefs):
+        if item_matches(pshort, item):
+            return i
+    return len(prefs)
+
+def policy_allows(pshort: str) -> bool:
+    if any(item_matches(pshort, it) for it in excls):
+        return False
+    if allows and not any(item_matches(pshort, it) for it in allows):
+        return False
+    if "free" in excls and pshort == "-":
+        return False
+    return True
+
+def cooldown_rem(d: Path) -> int:
+    if cooldown_min <= 0:
+        return 0
+    best_rem = 0
+    for name in ("last_429", "last_429.all", f"last_429.{gkey}"):
+        f = d / name
+        if not f.is_file():
+            continue
+        try:
+            ts = int(re.sub(r"[^0-9]", "", f.read_text(encoding="utf-8", errors="ignore")) or "0")
+        except Exception:
+            ts = 0
+        rem_s = ts + cooldown_min * 60 - now_ts
+        if ts and rem_s > 0:
+            rem_m = (rem_s + 59) // 60
+            if rem_m > best_rem:
+                best_rem = rem_m
+    return best_rem
+
+def model_supported(d: Path) -> bool:
+    if not model:
+        return True
+    mf = d / "models.txt"
+    if not mf.is_file():
+        return True
+    try:
+        txt = mf.read_text(encoding="utf-8", errors="ignore").lower()
+    except OSError:
+        return True
+    if not txt.strip():
+        return True
+    norm_txt = re.sub(r"[^a-z0-9]+", " ", txt)
+    req = [t for t in re.sub(r"[^a-z0-9]+", " ", model.lower()).split() if t not in ("low", "medium", "high", "xhigh", "thinking")]
+    return all(re.search(rf"\b{re.escape(t)}\b", norm_txt) for t in req) if req else True
+
+def quota_min_pct(d: Path):
+    uf = d / "usage.tsv"
+    if not uf.is_file():
+        return None
+    vals = []
+    try:
+        for ln in uf.read_text(encoding="utf-8", errors="ignore").splitlines():
+            p = ln.split("\t")
+            if len(p) < 4 or p[0] != gname:
+                continue
+            try:
+                pct = float(p[2].rstrip("%"))
+                reset = datetime.datetime.fromisoformat(p[3].replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            vals.append(100.0 if reset <= now_dt else pct)
+    except OSError:
+        return None
+    return min(vals) if vals else None
+
+def status_blocks(st: str, d: Path) -> bool:
+    if not st.startswith("exhausted:"):
+        return False
+    rest = st[len("exhausted:"):]
+    if rest.startswith("claude:"): sg = "claude"
+    elif rest.startswith("argon:"): sg = "argon"
+    elif rest.startswith("gemini:"): sg = "gemini"
+    elif rest.startswith("all:"): sg = "all"
+    else: sg = "all"
+    if sg != "all" and sg != gkey:
+        return False
+    uf = d / "usage.tsv"
+    sf = d / "status"
+    if uf.is_file() and sf.is_file() and uf.stat().st_mtime > sf.stat().st_mtime:
+        return False
+    return True
+
+best_d = acc_dir / best
+best_pshort = plan_bucket(read_first_line(best_d / "plan"))
+best_tier = tier_of(best_pshort)
+
+def emit(dec: str, reason: str) -> None:
+    clean = reason.replace("\t", " ").replace("\r", " ").replace("\n", " ")
+    print(dec)
+    print(clean)
+    sys.exit(0)
+
+if forced:
+    emit("switch", f"已指定 --force 强制同步至最优账号 {best}（{best_pshort}）")
+
+if not current:
+    emit("switch", f"未识别当前默认账号（缺少登录文件或哈希与号池不匹配），切换至 {best}（{best_pshort}）")
+
+cur_d = acc_dir / current
+cur_st = read_first_line(cur_d / "status") or "ok"
+cur_pshort = plan_bucket(read_first_line(cur_d / "plan"))
+cur_tier = tier_of(cur_pshort)
+
+if current in user_excl:
+    emit("switch", f"当前账号 {current} 在排除名单中，切换至 {best}（{best_pshort}）")
+if current in res_excl:
+    emit("switch", f"当前账号 {current} 未通过 AGYX_AGY_RESOLVER 兼容性校验（依赖专用补丁二进制或 resolver 异常），切换至 {best}（{best_pshort}）")
+if not policy_allows(cur_pshort):
+    emit("switch", f"当前账号 {current}（{cur_pshort}）不符合当前套餐策略，切换至 {best}（{best_pshort}）")
+if not (cur_st == "ok" or cur_st.startswith("exhausted:")):
+    emit("switch", f"当前账号 {current} 状态异常（{cur_st}），切换至 {best}（{best_pshort}）")
+if status_blocks(cur_st, cur_d):
+    emit("switch", f"当前账号 {current} 状态已标记耗尽（{cur_st}），切换至 {best}（{best_pshort}）")
+cd = cooldown_rem(cur_d)
+if cd > 0:
+    emit("switch", f"当前账号 {current} 处于 429 冷却中（剩余 {cd}m），切换至 {best}（{best_pshort}）")
+if not model_supported(cur_d):
+    emit("switch", f"当前账号 {current} 不支持目标模型（{model}），切换至 {best}（{best_pshort}）")
+
+cur_q = quota_min_pct(cur_d)
+if cur_q is not None and cur_q < min_pct_val:
+    emit("switch", f"当前账号 {current} {gkey} 组余量低于阈值（{cur_q:.0f}% < {min_pct_disp}%），切换至 {best}（{best_pshort}）")
+
+if best_tier < cur_tier:
+    emit("switch", f"更高优先级档位恢复可用（{cur_pshort} -> {best_pshort}），由 {current} 升级回 {best}")
+
+q_disp = f"{cur_q:.0f}%" if cur_q is not None else "未知"
+emit("keep", f"当前账号 {current}（{cur_pshort}，{gkey}={q_disp}）健康且位于当前最高可用档位，跳过切换")
+PY
+	) || die "判定同步策略失败"
+
+	local decision="" reason=""
+	{
+		IFS= read -r decision
+		IFS= read -r reason
+	} <<< "$dec_out"
+
+	if [ "$decision" = "keep" ]; then
+		if [ "$json_out" -eq 1 ]; then
+			_sync_default_emit_json "keep" "$dry_run" "$force" 0 "$current" "$current" "$cur_plan" "$cur_plan" "$gkey" "$model" "$min_pct" "$prefer_plan" "$allow_plans" "$excl_plans" "$res_excl_csv" "$target_dir" "" "$reason"
+		else
+			printf '%skeep %s (%s) - %s\n' "$prefix" "$current" "$cur_plan" "$reason"
+		fi
+		return 0
+	fi
+
+	# decision == switch
+	if [ "$dry_run" -eq 1 ]; then
+		if [ "$json_out" -eq 1 ]; then
+			_sync_default_emit_json "switch" 1 "$force" 0 "$current" "$best" "$cur_plan" "$best_plan" "$gkey" "$model" "$min_pct" "$prefer_plan" "$allow_plans" "$excl_plans" "$res_excl_csv" "$target_dir" "" "$reason"
+		else
+			printf '%sswitch %s -> %s (%s) - %s\n' "$prefix" "${current:-unknown}" "$best" "$best_plan" "$reason"
+		fi
+		return 0
+	fi
+
+	local src_token; src_token=$(token_of "$ACC/$best/home")
+	[ ! -L "$src_token" ] && [ -f "$src_token" ] && [ ! -d "$src_token" ] || die "目标账号 $best 缺少有效登录文件（或为符号链接）"
+	for _chk_p in "$target_token" "$target_bak" "$target_meta"; do
+		[ ! -L "$_chk_p" ] || die "目标路径为符号链接，拒绝覆盖：$_chk_p"
+		[ ! -d "$_chk_p" ] || die "目标路径存在同名目录冲突，拒绝覆盖：$_chk_p"
+	done
+	mkdir -p "$target_dir" || die "无法创建目标目录：$target_dir"
+
+	local written_bak=""
+	if [ -f "$target_token" ]; then
+		[ ! -L "$target_token" ] || die "目标登录文件路径为符号链接，拒绝读取备份：$target_token"
+		[ ! -L "$target_bak" ] || die "备份路径为符号链接，拒绝覆盖：$target_bak"
+		atomic_copy_file_0600 "$target_token" "$target_bak" || die "备份旧默认登录文件失败：$target_bak"
+		written_bak="$target_bak"
+	fi
+
+	[ ! -L "$target_token" ] || die "目标登录文件路径为符号链接，拒绝覆盖：$target_token"
+	atomic_copy_file_0600 "$src_token" "$target_token" || die "原子替换默认登录文件失败：$target_token"
+
+	[ ! -L "$target_meta" ] || die "元数据文件路径为符号链接，拒绝覆盖：$target_meta"
+	local meta_content
+	meta_content=$(printf 'account=%s\nupdated_at=%s' "$best" "$(now)")
+	atomic_write_file "$target_meta" "$meta_content" || die "写入元数据标记失败：$target_meta"
+	chmod 600 "$target_meta" 2>/dev/null || true
+
+	if [ "$json_out" -eq 1 ]; then
+		_sync_default_emit_json "switch" 0 "$force" 1 "$current" "$best" "$cur_plan" "$best_plan" "$gkey" "$model" "$min_pct" "$prefer_plan" "$allow_plans" "$excl_plans" "$res_excl_csv" "$target_dir" "$written_bak" "$reason"
+	else
+		printf 'switch %s -> %s (%s) - %s\n' "${current:-unknown}" "$best" "$best_plan" "$reason"
+	fi
+	return 0
+}
+
 # 纯只读命令分派在前，确保零写盘（不建账号池目录）
 case "${1:-}" in
 	resolve-agy) shift; cmd_resolve_agy "$@" ;;
+	sync-default) shift; cmd_sync_default "$@" ;;
 	-h|--help|--agyx-help) awk 'NR==1{next} /^set -u/{exit} {sub(/^# ?/,""); print}' "$0" ;;
 	--version|-v) exec "$AGY" "$@" ;;
 	ls|list) cmd_ls ;;
