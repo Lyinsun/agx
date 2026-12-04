@@ -490,6 +490,188 @@ class AgxTuiTests(unittest.TestCase):
         self.assertIn("snap_dis", r.stdout)
         self.assertIn("停/0%", r.stdout)
 
+    def test_exhausted_missing_reset_never_falls_back_to_other_window(self) -> None:
+        now = self.now_dt
+        r_1h = (now + datetime.timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+        r_5d = (now + datetime.timedelta(days=5, hours=2)).isoformat().replace("+00:00", "Z")
+
+        def mk(**kw):
+            base = dict(
+                name="a", idx=0, email="a@example.com", plan_raw="Google AI Ultra",
+                plan_short="Ultra", plan_rank=0, weight=20.0,
+                status_raw="ok", status_kind="ok", status_short="ok",
+            )
+            base.update(kw)
+            return self.mod.AccountInfo(**base)
+
+        # Weekly 0% with missing weekly reset, while 5h is 80% resetting in 1h -> must NOT show 5h:1h
+        a_w_miss = mk(g5=80.0, g5_reset=r_1h, gw=0.0, gw_reset="")
+        txt, sev = self.mod.select_primary_reset(a_w_miss, now, "gemini")
+        self.assertEqual((txt, sev), ("周:未知", "exhausted"))
+        self.assertNotIn("5h", txt)
+
+        # Weekly disabled with epoch-0 placeholder reset, 5h has 1h reset -> still 周:未知
+        a_w_dis_miss = mk(g5=50.0, g5_reset=r_1h, gw=0.0, gw_disabled=True, gw_reset="1970-01-01T00:00:00Z")
+        self.assertEqual(self.mod.select_primary_reset(a_w_dis_miss, now, "gemini"), ("周:未知", "exhausted"))
+
+        # Reverse: 5h 0% with missing 5h reset, while weekly is 80% resetting in 5d -> must NOT show weekly reset
+        a_5h_miss = mk(g5=0.0, g5_reset="", gw=80.0, gw_reset=r_5d)
+        txt5, sev5 = self.mod.select_primary_reset(a_5h_miss, now, "gemini")
+        self.assertEqual((txt5, sev5), ("5h:未知", "exhausted"))
+        self.assertNotIn("周", txt5)
+
+        # Claude group symmetric checks
+        a_c_w_miss = mk(c5=80.0, c5_reset=r_1h, cw=0.0, cw_reset="")
+        self.assertEqual(self.mod.select_primary_reset(a_c_w_miss, now, "claude"), ("周:未知", "exhausted"))
+        a_c_5h_miss = mk(c5=0.0, c5_disabled=True, c5_reset="", cw=90.0, cw_reset=r_5d)
+        self.assertEqual(self.mod.select_primary_reset(a_c_5h_miss, now, "claude"), ("5h:未知", "exhausted"))
+
+        # Verify --snapshot also shows 周:未知 instead of falling back to 5h:1h
+        real_now = datetime.datetime.now(datetime.timezone.utc)
+        real_1h = (real_now + datetime.timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+        make_tui_account(
+            self.pool,
+            "wk_no_rst",
+            usage_rows=[
+                ("Gemini Models", "Five Hour", "80%", real_1h),
+                ("Gemini Models", "Weekly", "0%", ""),
+            ],
+        )
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(self.real_home),
+            "AGYX_REAL_HOME": str(self.real_home),
+            "AGYX_ROOT": str(self.pool),
+            "AGYX_PROXY": "keep",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        r = subprocess.run(
+            ["python3", str(AGX_TUI_BIN), "--snapshot"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("周:未知", r.stdout)
+        self.assertNotIn("5h:1h", r.stdout)
+        self.assertNotIn("5h:59m", r.stdout)
+
+    def test_parse_usage_tsv_strict_window_names_and_malformed_rows_ignored(self) -> None:
+        now = self.now_dt
+        g5_ts = (now + datetime.timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+        gw_ts = (now + datetime.timedelta(days=5)).isoformat().replace("+00:00", "Z")
+        c5_ts = (now + datetime.timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+        cw_ts = (now + datetime.timedelta(days=6)).isoformat().replace("+00:00", "Z")
+
+        # Valid rows followed by malformed/empty/ambiguous window rows must NOT overwrite weekly/5h or mark exhausted
+        tsv_after = "\n".join([
+            f"Gemini Models\tFive Hour\t80%\t{g5_ts}",
+            f"Gemini Models\tWeekly\t75%\t{gw_ts}",
+            "Gemini Models\tgarbage\tdisabled\t",
+            "Gemini Models\t\t0%\t",
+            "Gemini Models\tfive week\t0%\t",
+            f"Claude and GPT models\t5-hour\t60%\t{c5_ts}",
+            f"Claude and GPT models\t7d\t90%\t{cw_ts}",
+            "Claude and GPT models\tgarbage\tdisabled\t",
+        ])
+        parsed = self.mod.parse_usage_tsv(tsv_after, now, "Gemini Models")
+        self.assertEqual(parsed["g5"], 80.0)
+        self.assertEqual(parsed["g5_reset"], g5_ts)
+        self.assertEqual(parsed["gw"], 75.0)
+        self.assertEqual(parsed["gw_reset"], gw_ts)
+        self.assertFalse(parsed["gw_disabled"])
+        self.assertEqual(parsed["c5"], 60.0)
+        self.assertEqual(parsed["c5_reset"], c5_ts)
+        self.assertEqual(parsed["cw"], 90.0)
+        self.assertEqual(parsed["cw_reset"], cw_ts)
+        self.assertFalse(parsed["cw_disabled"])
+        self.assertFalse(parsed["quota_exhausted"])
+        self.assertEqual(parsed["target_vals"], [0.8, 0.75])
+
+        # Also test reversed order (garbage before valid rows) and Chinese '周' window name
+        tsv_before = "\n".join([
+            "Gemini Models\tgarbage\tdisabled\t",
+            f"Gemini Models\t5h\t50%\t{g5_ts}",
+            f"Gemini Models\t周\t70%\t{gw_ts}",
+        ])
+        parsed2 = self.mod.parse_usage_tsv(tsv_before, now, "Gemini Models")
+        self.assertEqual(parsed2["g5"], 50.0)
+        self.assertEqual(parsed2["gw"], 70.0)
+        self.assertEqual(parsed2["gw_reset"], gw_ts)
+        self.assertFalse(parsed2["quota_exhausted"])
+        self.assertEqual(parsed2["target_vals"], [0.5, 0.7])
+
+    def test_short_narrow_screen_shows_all_four_windows_without_truncation(self) -> None:
+        now = datetime.datetime.now(datetime.timezone.utc).replace(second=0, microsecond=0)
+        r_g5 = (now + datetime.timedelta(hours=1, minutes=20)).isoformat().replace("+00:00", "Z")
+        r_gw = (now + datetime.timedelta(days=4, hours=5)).isoformat().replace("+00:00", "Z")
+        r_c5 = (now + datetime.timedelta(minutes=50)).isoformat().replace("+00:00", "Z")
+        r_cw = (now + datetime.timedelta(days=6, hours=3)).isoformat().replace("+00:00", "Z")
+
+        make_tui_account(
+            self.pool,
+            "narrow_4win",
+            status="exhausted:gemini:2026-12-04T03:00:00+0800",
+            usage_rows=[
+                ("Gemini Models", "Five Hour", "0%", r_g5),
+                ("Gemini Models", "Weekly", "20%", r_gw),
+                ("Claude and GPT models", "Five Hour", "35%", r_c5),
+                ("Claude and GPT models", "Weekly", "65%", r_cw),
+            ],
+            last_429_ts=int(now.timestamp()) - 60,
+        )
+        (self.pool / "order").write_text("narrow_4win\n", encoding="utf-8")
+
+        with mock.patch.object(curses, "color_pair", side_effect=lambda n: n * 256):
+            tui = self.mod.AgxTui(model="", pick_mode=True)
+            tui.filter_idx = 4  # all
+            tui.rebuild_view()
+
+            for max_y, max_x in ((10, 60), (11, 60), (10, 50)):
+                win = FakeCursesWindow(max_y, max_x, self.mod.str_width)
+                tui.draw(win, now_dt=now)
+                self.assertEqual(win.overflow_errors, [], f"overflow at {max_y}x{max_x}")
+                for y in range(max_y):
+                    limit = max_x - 1 if y == max_y - 1 else max_x
+                    self.assertLessEqual(win.row_max_end(y), limit, f"row {y} exceeded {limit} at {max_y}x{max_x}")
+                # Detail line at det_y + 2 = (max_y - 5) + 2 = max_y - 3
+                det_line = win.row_text(max_y - 3)
+                for expected in ("G5h", "1h20m", "G周", "4d5h", "C5h", "50m", "C周", "6d3h"):
+                    self.assertIn(expected, det_line, f"missing {expected!r} in {det_line!r} at {max_y}x{max_x}")
+
+    def test_non_finite_floats_and_extreme_timestamps_safely_discarded(self) -> None:
+        now = self.now_dt
+        g5_ts = (now + datetime.timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+        gw_ts = (now + datetime.timedelta(days=3)).isoformat().replace("+00:00", "Z")
+
+        # 1. nan / inf / -inf must be ignored without polluting quotas or target_vals
+        tsv_non_finite = "\n".join([
+            f"Gemini Models\tFive Hour\t60%\t{g5_ts}",
+            f"Gemini Models\tFive Hour\tnan\t{g5_ts}",
+            f"Gemini Models\tWeekly\tinf\t{gw_ts}",
+            f"Claude and GPT models\tFive Hour\t-inf%\t{g5_ts}",
+            f"Claude and GPT models\tWeekly\tNaN%\t{gw_ts}",
+        ])
+        parsed = self.mod.parse_usage_tsv(tsv_non_finite, now, "Gemini Models")
+        self.assertEqual(parsed["g5"], 60.0)
+        self.assertIsNone(parsed["gw"])
+        self.assertIsNone(parsed["c5"])
+        self.assertIsNone(parsed["cw"])
+        self.assertEqual(parsed["target_vals"], [0.6])
+        self.assertFalse(parsed["quota_exhausted"])
+
+        # 2. Extreme timestamps (OverflowError / OSError) must return None / '-' without raising
+        extreme_inputs = (
+            "0001-01-01T00:00:00+23:00",
+            "9999-12-31T23:59:59-23:00",
+            "9" * 20,
+        )
+        for bad_ts in extreme_inputs:
+            self.assertIsNone(self.mod.parse_reset_dt(bad_ts), f"parse_reset_dt failed for {bad_ts!r}")
+            self.assertEqual(self.mod.fmt_reset(bad_ts, now), "-", f"fmt_reset failed for {bad_ts!r}")
+            self.assertEqual(self.mod.fmt_reset(bad_ts, now, compact=True), "-", f"fmt_reset compact failed for {bad_ts!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -307,20 +307,24 @@ def parse_reset_dt(iso_str: str) -> datetime.datetime | None:
             val = float(s)
         except ValueError:
             return None
-        if val <= 0:
+        if not math.isfinite(val) or val <= 0:
             return None
         try:
             dt = datetime.datetime.fromtimestamp(val, tz=datetime.timezone.utc)
+            if dt < MIN_VALID_RESET_DT:
+                return None
+            dt.astimezone()
         except (ValueError, OverflowError, OSError):
             return None
-        return dt if dt >= MIN_VALID_RESET_DT else None
+        return dt
     try:
         dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00").replace("z", "+00:00"))
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=datetime.timezone.utc)
-    if dt.timestamp() <= 0 or dt < MIN_VALID_RESET_DT:
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        if dt.timestamp() <= 0 or dt < MIN_VALID_RESET_DT:
+            return None
+        dt.astimezone()
+    except (ValueError, OverflowError, OSError):
         return None
     return dt
 
@@ -400,7 +404,11 @@ def parse_usage_tsv(text: str, now_dt: datetime.datetime, gname: str) -> dict[st
         pct_s = p[2].strip()
         reset_s = p[3].strip() if len(p) >= 4 else ""
         reset_dt = parse_reset_dt(reset_s)
-        is_five = win_name.lower().startswith("five") or "5h" in win_name.lower()
+        win_low = win_name.lower()
+        is_five = ("five" in win_low) or ("5h" in win_low) or ("5-hour" in win_low) or ("5 hour" in win_low)
+        is_week = ("week" in win_low) or ("weekly" in win_low) or ("7d" in win_low) or ("周" in win_name)
+        if is_five == is_week:
+            continue
         is_disabled = pct_s.lower().startswith("disabled")
 
         if is_disabled:
@@ -420,13 +428,15 @@ def parse_usage_tsv(text: str, now_dt: datetime.datetime, gname: str) -> dict[st
                     if grp.startswith("Gemini"):
                         if is_five and not g5_r:
                             g5_r = reset_s
-                        elif (not is_five) and not gw_r:
+                        elif is_week and not gw_r:
                             gw_r = reset_s
                     elif grp.startswith("Claude"):
                         if is_five and not c5_r:
                             c5_r = reset_s
-                        elif (not is_five) and not cw_r:
+                        elif is_week and not cw_r:
                             cw_r = reset_s
+                continue
+            if not math.isfinite(pct):
                 continue
             if reset_dt is not None and reset_dt <= now_dt:
                 eff_pct = 100.0
@@ -440,12 +450,12 @@ def parse_usage_tsv(text: str, now_dt: datetime.datetime, gname: str) -> dict[st
         if grp.startswith("Gemini"):
             if is_five:
                 g5, g5_r, g5_dis = eff_pct, reset_s, dis_flag
-            else:
+            elif is_week:
                 gw, gw_r, gw_dis = eff_pct, reset_s, dis_flag
         elif grp.startswith("Claude"):
             if is_five:
                 c5, c5_r, c5_dis = eff_pct, reset_s, dis_flag
-            else:
+            elif is_week:
                 cw, cw_r, cw_dis = eff_pct, reset_s, dis_flag
 
         if grp == gname:
@@ -568,16 +578,12 @@ def select_primary_reset(
     if w_limited:
         if sw != "-":
             return fmt_w(sw), ("overdue" if sw == "待刷" else "exhausted")
-        if s5 != "-":
-            return fmt_5(s5), ("overdue" if s5 == "待刷" else "exhausted")
-        return "周耗尽", "exhausted"
+        return "周:未知", "exhausted"
 
     if h5_limited:
         if s5 != "-":
             return fmt_5(s5), ("overdue" if s5 == "待刷" else "exhausted")
-        if sw != "-":
-            return fmt_w(sw), ("overdue" if sw == "待刷" else "exhausted")
-        return ("停用" if d5 else "5h耗尽"), "exhausted"
+        return "5h:未知", "exhausted"
 
     if p5 is not None and p5 < 100.0 and s5 != "-":
         return fmt_5(s5), ("overdue" if s5 == "待刷" else "partial")
@@ -634,49 +640,92 @@ def compute_table_layout(max_x: int) -> dict[str, Any]:
     }
 
 
+def _fmt_short_countdown(iso_str: str, now_dt: datetime.datetime) -> str:
+    """Ultra-compact countdown (e.g. '45m', '2h15m', '5d3h', '待刷', '-') for narrow screens."""
+    dt = parse_reset_dt(iso_str)
+    if dt is None:
+        return "-"
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=datetime.timezone.utc)
+    if dt <= now_dt:
+        return "待刷"
+    delta_s = (dt - now_dt).total_seconds()
+    mins = int(delta_s // 60)
+    if delta_s < 60:
+        return "<1m"
+    if mins < 60:
+        return f"{mins}m"
+    hours = mins // 60
+    rem_m = mins % 60
+    if hours < 24:
+        return f"{hours}h{rem_m}m" if rem_m else f"{hours}h"
+    days = hours // 24
+    rem_h = hours % 24
+    return f"{days}d{rem_h}h" if rem_h else f"{days}d"
+
+
 def format_detail_lines(
     cur: AccountInfo,
     now_dt: datetime.datetime,
     active_group: str = "gemini",
     two_lines: bool = True,
+    max_width: int = 120,
 ) -> list[tuple[str, str]]:
     """Build footer detail line(s) for the selected account.
 
     Returns list of (text, kind) where kind is 'error', 'active_reset', or 'secondary_reset'.
     """
-    def _win_desc(disabled: bool, reset_s: str, peer_weekly_zero: bool) -> str:
-        r = fmt_reset(reset_s, now_dt, compact=False)
+    def _win_desc(disabled: bool, reset_s: str, peer_weekly_zero: bool, *, short: bool = False) -> str:
+        r = _fmt_short_countdown(reset_s, now_dt) if short else fmt_reset(reset_s, now_dt, compact=False)
         if disabled:
             if r != "-":
                 return f"停/{r}"
             if peer_weekly_zero:
-                return "停(周耗尽)"
+                return "停(周)" if short else "停(周耗尽)"
             return "停(-)"
         return r
 
     g_w_zero = cur.gw_disabled or (cur.gw is not None and cur.gw <= MIN_PCT)
     c_w_zero = cur.cw_disabled or (cur.cw is not None and cur.cw <= MIN_PCT)
-    g5_d = _win_desc(cur.g5_disabled, cur.g5_reset, g_w_zero)
-    gw_d = _win_desc(cur.gw_disabled, cur.gw_reset, False)
-    c5_d = _win_desc(cur.c5_disabled, cur.c5_reset, c_w_zero)
-    cw_d = _win_desc(cur.cw_disabled, cur.cw_reset, False)
+    g5_d = _win_desc(cur.g5_disabled, cur.g5_reset, g_w_zero, short=False)
+    gw_d = _win_desc(cur.gw_disabled, cur.gw_reset, False, short=False)
+    c5_d = _win_desc(cur.c5_disabled, cur.c5_reset, c_w_zero, short=False)
+    cw_d = _win_desc(cur.cw_disabled, cur.cw_reset, False, short=False)
+    g5_s = _win_desc(cur.g5_disabled, cur.g5_reset, g_w_zero, short=True)
+    gw_s = _win_desc(cur.gw_disabled, cur.gw_reset, False, short=True)
+    c5_s = _win_desc(cur.c5_disabled, cur.c5_reset, c_w_zero, short=True)
+    cw_s = _win_desc(cur.cw_disabled, cur.cw_reset, False, short=True)
+
+    def _pick_four_win_line() -> str:
+        full_one = f" 重置: G5h {g5_d}  G周 {gw_d}  | C5h {c5_d}  C周 {cw_d}"
+        if str_width(full_one) <= max_width:
+            return full_one
+        compact_one = f" G5h:{g5_s} G周:{gw_s} | C5h:{c5_s} C周:{cw_s}"
+        if str_width(compact_one) <= max_width:
+            return compact_one
+        return f"G5h:{g5_s} G周:{gw_s}|C5h:{c5_s} C周:{cw_s}"
 
     if two_lines:
         if cur.is_bad:
             diag = f" 诊断: {cur.error_hint or cur.status_raw}"
-            rst = f" 重置: G5h {g5_d}  G周 {gw_d}  | C5h {c5_d}  C周 {cw_d}"
-            return [(diag, "error"), (rst, "secondary_reset")]
-        g_line = f" Gemini重置: 5h {g5_d}  | 周 {gw_d}  | 状态:{cur.status_raw}"
-        c_line = f" Claude重置: 5h {c5_d}  | 周 {cw_d}"
-        if cur.error_hint:
-            c_line += f"  | 提示:{cur.error_hint}"
+            return [(diag, "error"), (_pick_four_win_line(), "secondary_reset")]
+        g_core = f" Gemini重置: 5h {g5_d}  | 周 {gw_d}"
+        if str_width(g_core) <= max_width:
+            g_line = f"{g_core}  | 状态:{cur.status_raw}"
+        else:
+            g_line = f" G5h:{g5_s} G周:{gw_s} | 状态:{cur.status_short}"
+        c_core = f" Claude重置: 5h {c5_d}  | 周 {cw_d}"
+        if str_width(c_core) <= max_width:
+            c_line = c_core + (f"  | 提示:{cur.error_hint}" if cur.error_hint else "")
+        else:
+            c_line = f" C5h:{c5_s} C周:{cw_s}" + (f" | {cur.error_hint}" if cur.error_hint else "")
         g_kind = "active_reset" if active_group != "claude" else "secondary_reset"
         c_kind = "active_reset" if active_group == "claude" else "secondary_reset"
         return [(g_line, g_kind), (c_line, c_kind)]
 
     if cur.is_bad:
         return [(f" 诊断: {cur.error_hint or cur.status_raw}", "error")]
-    return [(f" 重置: G5h {g5_d}  G周 {gw_d}  | C5h {c5_d}  C周 {cw_d}", "active_reset")]
+    return [(_pick_four_win_line(), "active_reset")]
 
 
 def scan_latest_log_hints(acct_dir: Path) -> tuple[str, str, str]:
@@ -1471,7 +1520,13 @@ class AgxTui:
             lu_str = datetime.datetime.fromtimestamp(cur.last_used).strftime("%m-%d %H:%M") if cur.last_used else "从未"
             d1 = f" 选中: {cur.email}  | 套餐:{cur.plan_raw or '未知'}  | 活跃:{cur.live}  | 上次使用:{lu_str}  | 评分:{cur.avail:.2f}"
             safe_addstr(stdscr, det_y + 1, 0, fit_text(d1, max_x), curses.color_pair(6) | curses.A_BOLD)
-            detail_lines = format_detail_lines(cur, now_dt, active_group=self.reset_group, two_lines=two_detail_lines)
+            detail_lines = format_detail_lines(
+                cur,
+                now_dt,
+                active_group=self.reset_group,
+                two_lines=two_detail_lines,
+                max_width=max_x,
+            )
             for off, (d_text, d_kind) in enumerate(detail_lines):
                 if d_kind == "error":
                     d_attr = curses.color_pair(3) | curses.A_BOLD
