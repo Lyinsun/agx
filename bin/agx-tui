@@ -222,6 +222,21 @@ def plan_short_and_weight(plan_raw: str) -> tuple[str, float, int]:
     return "-", 0.8, 3
 
 
+def _is_agy_cmdline(cmd: list[bytes]) -> bool:
+    if not cmd or not cmd[0]:
+        return False
+    base = os.path.basename(cmd[0].decode("utf-8", errors="ignore"))
+    if base == "agy" or base.startswith("agy-"):
+        return True
+    if base in ("sh", "bash", "dash", "zsh") and len(cmd) >= 2 and cmd[1]:
+        arg1 = cmd[1].decode("utf-8", errors="ignore")
+        if not arg1.startswith("-"):
+            b1 = os.path.basename(arg1)
+            if b1 == "agy" or b1.startswith("agy-"):
+                return True
+    return False
+
+
 def count_live_processes() -> dict[str, int]:
     counts: dict[str, int] = {}
     prefixes = {str(ACC_DIR.resolve()).rstrip("/") + "/", str(ACC_DIR).rstrip("/") + "/"}
@@ -231,9 +246,7 @@ def count_live_processes() -> dict[str, int]:
                 continue
             try:
                 cmd = Path(entry.path, "cmdline").read_bytes().split(b"\0")
-                if not cmd or not cmd[0]:
-                    continue
-                if os.path.basename(cmd[0].decode("utf-8", errors="ignore")) != "agy":
+                if not _is_agy_cmdline(cmd):
                     continue
                 env_b = Path(entry.path, "environ").read_bytes().split(b"\0")
                 home_val = ""

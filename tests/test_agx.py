@@ -1306,6 +1306,471 @@ printf '/opt/custom-agy/%s/agy\\n' "$1"
         self.assertNotEqual(self.run_agx(["mark", "../escape", "bad"]).returncode, 0)
         self.assertNotEqual(self.run_agx(["mark", "no_such_acct", "429"]).returncode, 0)
 
+    def test_fail_closed_unknown_plan_and_allow_plans(self) -> None:
+        future = "2099-01-01T00:00:00Z"
+        u_unk = make_account(
+            self.pool,
+            "u_unk",
+            plan="",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+        )
+        make_account(
+            self.pool,
+            "u_weird",
+            plan="Mystery Tier",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+        )
+        make_account(
+            self.pool,
+            "f_free",
+            plan="Antigravity Starter Quota",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+        )
+        make_account(
+            self.pool,
+            "p_exh",
+            plan="Google AI Pro",
+            usage_rows=[("Gemini Models", "Five Hour", "1%", future)],
+        )
+
+        # 1. AGYX_ALLOW_FREE=0 without --exclude-plan unknown MUST fail-closed on empty/unrecognized plans
+        r_fc1 = self.run_agx(["pick", "--explain", "gemini-4-neon-high"], {"AGYX_ALLOW_FREE": "0"})
+        self.assertNotEqual(r_fc1.returncode, 0)
+        self.assertEqual(r_fc1.stdout.strip(), "")
+        self.assertIn("excl-plan(unknown:fail-closed)", r_fc1.stderr)
+
+        # 2. --exclude-plan free alone also fail-closes unknown plans when AGYX_REFRESH_MIN=0
+        r_fc2 = self.run_agx(["pick", "--exclude-plan", "free", "gemini-4-neon-high"])
+        self.assertNotEqual(r_fc2.returncode, 0)
+        self.assertEqual(r_fc2.stdout.strip(), "")
+
+        # 3. With AGYX_REFRESH_MIN=30 and fresh usage.tsv, if probe_plan fails -> still fail-closed!
+        fail_probe_agy = self.tmp / "fail_probe_agy"
+        write_executable(fail_probe_agy, "#!/usr/bin/env bash\nexit 1\n")
+        r_fc3 = self.run_agx(
+            ["pick", "gemini-4-neon-high"],
+            {"AGYX_ALLOW_FREE": "0", "AGYX_REFRESH_MIN": "30", "AGYX_AGY": str(fail_probe_agy)},
+        )
+        self.assertNotEqual(r_fc3.returncode, 0)
+        self.assertEqual(r_fc3.stdout.strip(), "")
+
+        # 4. With AGYX_REFRESH_MIN=30, if probe_plan reveals Free -> rejected; if Pro -> accepted!
+        probe_agy = self.tmp / "probe_agy"
+        write_executable(
+            probe_agy,
+            """#!/usr/bin/env python3
+import json, os, subprocess, sys
+args = sys.argv[1:]
+settings = None
+for i, a in enumerate(args):
+    if a == "--settings" and i + 1 < len(args):
+        settings = json.loads(args[i + 1])
+if settings and "statusLine" in settings:
+    cmd = settings["statusLine"]["command"]
+    tier = os.environ.get("FAKE_PROBE_TIER", "")
+    payload = json.dumps({"email": "u@example.com", "plan_tier": tier, "agent_state": "idle"})
+    subprocess.run(["bash", "-c", cmd], input=payload, text=True, check=False)
+""",
+        )
+        r_probe_free = self.run_agx(
+            ["pick", "gemini-4-neon-high"],
+            {
+                "AGYX_ALLOW_FREE": "0",
+                "AGYX_REFRESH_MIN": "30",
+                "AGYX_AGY": str(probe_agy),
+                "AGYX_EXCLUDE_ACCOUNTS": "u_weird",
+                "FAKE_PROBE_TIER": "Google AI Free",
+            },
+        )
+        self.assertNotEqual(r_probe_free.returncode, 0)
+        self.assertEqual(r_probe_free.stdout.strip(), "")
+        self.assertEqual((u_unk / "plan").read_text(encoding="utf-8").strip(), "Google AI Free")
+
+        # Reset u_unk plan to empty, now probe reveals Google AI Pro -> accepted
+        (u_unk / "plan").unlink()
+        r_probe_pro = self.run_agx(
+            ["pick", "gemini-4-neon-high"],
+            {
+                "AGYX_ALLOW_FREE": "0",
+                "AGYX_REFRESH_MIN": "30",
+                "AGYX_AGY": str(probe_agy),
+                "AGYX_EXCLUDE_ACCOUNTS": "u_weird",
+                "FAKE_PROBE_TIER": "Google AI Pro",
+            },
+        )
+        self.assertEqual(r_probe_pro.returncode, 0, r_probe_pro.stderr)
+        self.assertEqual(r_probe_pro.stdout.strip(), "u_unk")
+
+        # Reset u_unk plan back to unknown for --allow-plans checks
+        (u_unk / "plan").unlink()
+
+        # 5. --allow-plans ultra,pro automatically excludes Free and unknown
+        r_al1 = self.run_agx(["pick", "--allow-plans", "ultra,pro", "--explain", "gemini-4-neon-high"])
+        self.assertNotEqual(r_al1.returncode, 0)
+        self.assertEqual(r_al1.stdout.strip(), "")
+        self.assertIn("allow_plan=[ultra,pro]", r_al1.stderr)
+        self.assertIn("not-in-allow(unknown)", r_al1.stderr)
+        self.assertIn("not-in-allow(free)", r_al1.stderr)
+
+        # Add known Pro and Ultra accounts -> allowlist + prefer-plan + env override work cleanly
+        make_account(
+            self.pool,
+            "p_ok",
+            plan="Google AI Pro",
+            usage_rows=[("Gemini Models", "Five Hour", "80%", future)],
+        )
+        make_account(
+            self.pool,
+            "u_ok",
+            plan="Google AI Ultra",
+            usage_rows=[("Gemini Models", "Five Hour", "20%", future)],
+        )
+        r_al2 = self.run_agx(
+            ["pick", "--prefer-plan", "ultra,pro", "--allow-plans", "ultra,pro", "gemini-4-neon-high"]
+        )
+        self.assertEqual(r_al2.returncode, 0, r_al2.stderr)
+        self.assertEqual(r_al2.stdout.strip(), "u_ok")
+
+        r_al3 = self.run_agx(
+            ["pick", "gemini-4-neon-high"],
+            {"AGYX_ALLOW_PLANS": "pro"},
+        )
+        self.assertEqual(r_al3.returncode, 0, r_al3.stderr)
+        self.assertEqual(r_al3.stdout.strip(), "p_ok")
+
+        # CLI --allow-plans overrides env AGYX_ALLOW_PLANS; --allow-plans none clears allowlist
+        r_al4 = self.run_agx(
+            ["pick", "--allow-plans", "pro", "gemini-4-neon-high"],
+            {"AGYX_ALLOW_PLANS": "ultra"},
+        )
+        self.assertEqual(r_al4.returncode, 0, r_al4.stderr)
+        self.assertEqual(r_al4.stdout.strip(), "p_ok")
+
+        r_al5 = self.run_agx(
+            ["pick", "--allow-plans", "none", "gemini-4-neon-high"],
+            {"AGYX_ALLOW_PLANS": "ultra", "AGYX_EXCLUDE_ACCOUNTS": "u_ok,p_ok,u_unk,u_weird"},
+        )
+        self.assertEqual(r_al5.returncode, 0, r_al5.stderr)
+        self.assertEqual(r_al5.stdout.strip(), "f_free")
+
+    def test_auto_resume_respects_exclude_and_allow_plans(self) -> None:
+        future = "2099-01-01T00:00:00Z"
+        f_owner = make_account(
+            self.pool,
+            "f_owner",
+            plan="Google AI Free",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+        )
+        u_unk_owner = make_account(
+            self.pool,
+            "u_unk_owner",
+            plan="",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+        )
+        p_dst = make_account(
+            self.pool,
+            "p_dst",
+            plan="Google AI Pro",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+        )
+
+        # Fake agy that prints HOME so we verify exactly which account ran
+        home_agy = self.tmp / "home_agy"
+        write_executable(
+            home_agy,
+            """#!/usr/bin/env bash
+echo "RAN_HOME=$HOME"
+echo "RAN_ARGS=$*"
+""",
+        )
+
+        def create_conv(acc: Path, cid: str) -> None:
+            db = acc / "home" / ".gemini" / "antigravity-cli" / "conversations" / f"{cid}.db"
+            conn = sqlite3.connect(str(db))
+            conn.execute("CREATE TABLE msgs (id INT);")
+            conn.execute("INSERT INTO msgs VALUES (42);")
+            conn.commit()
+            conn.close()
+
+        cid_free = "11111111-aaaa-bbbb-cccc-000000000001"
+        cid_unk = "11111111-aaaa-bbbb-cccc-000000000002"
+        create_conv(f_owner, cid_free)
+        create_conv(u_unk_owner, cid_unk)
+
+        # 1. Auto-resume on Free owner with AGYX_ALLOW_FREE=0 MUST NOT reuse f_owner; auto-handoffs to p_dst
+        r1 = self.run_agx(
+            ["-a", "auto", "--resume", cid_free, "-p", "hi"],
+            {"AGYX_ALLOW_FREE": "0", "AGYX_AGY": str(home_agy)},
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertIn(f"RAN_HOME={p_dst / 'home'}", r1.stdout)
+        self.assertTrue((p_dst / "home" / ".gemini" / "antigravity-cli" / "conversations" / f"{cid_free}.db").is_file())
+
+        # Remove handed-off copy from p_dst to test strict rejection when no eligible replacement exists
+        (p_dst / "home" / ".gemini" / "antigravity-cli" / "conversations" / f"{cid_free}.db").unlink()
+
+        # 2. Auto-resume on Free owner with --allow-plans ultra (no Ultra in pool) -> fails cleanly, never runs f_owner
+        r2 = self.run_agx(
+            ["-a", "auto", "--allow-plans", "ultra", "--resume", cid_free, "-p", "hi"],
+            {"AGYX_AGY": str(home_agy)},
+        )
+        self.assertNotEqual(r2.returncode, 0)
+        self.assertNotIn("RAN_HOME=", r2.stdout)
+
+        # 3. Auto-resume on Unknown owner with AGYX_ALLOW_FREE=0 & no other account -> fail-closed, never runs u_unk_owner
+        r3 = self.run_agx(
+            ["-a", "auto", "--resume", cid_unk, "-p", "hi"],
+            {"AGYX_ALLOW_FREE": "0", "AGYX_EXCLUDE_ACCOUNTS": "p_dst", "AGYX_AGY": str(home_agy)},
+        )
+        self.assertNotEqual(r3.returncode, 0)
+        self.assertNotIn("RAN_HOME=", r3.stdout)
+
+        # 4. Auto-resume on owner listed in AGYX_EXCLUDE_ACCOUNTS -> migrates to p_dst instead of reusing f_owner
+        r4 = self.run_agx(
+            ["-a", "auto", "--resume", cid_free, "-p", "hi"],
+            {"AGYX_EXCLUDE_ACCOUNTS": "f_owner,u_unk_owner", "AGYX_AGY": str(home_agy)},
+        )
+        self.assertEqual(r4.returncode, 0, r4.stderr)
+        self.assertIn(f"RAN_HOME={p_dst / 'home'}", r4.stdout)
+
+        # 5. Explicit -a f_owner keeps explicit fixed-account semantics
+        r5 = self.run_agx(
+            ["-a", "f_owner", "--resume", cid_free, "-p", "hi"],
+            {"AGYX_ALLOW_FREE": "0", "AGYX_AGY": str(home_agy)},
+        )
+        self.assertEqual(r5.returncode, 0, r5.stderr)
+        self.assertIn(f"RAN_HOME={f_owner / 'home'}", r5.stdout)
+
+    def test_missing_option_values_and_allow_free_precedence(self) -> None:
+        future = "2099-01-01T00:00:00Z"
+        p1 = make_account(
+            self.pool,
+            "p1",
+            plan="Google AI Pro",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+        )
+        make_account(
+            self.pool,
+            "f1",
+            plan="Google AI Free",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+        )
+        cid = "22222222-aaaa-bbbb-cccc-000000000001"
+        db = p1 / "home" / ".gemini" / "antigravity-cli" / "conversations" / f"{cid}.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute("CREATE TABLE t (x INT);")
+        conn.commit()
+        conn.close()
+
+        # 1. Missing or flag-like values MUST error out (never swallow next option like -p / --allow-free / --model)
+        bad_invocations = [
+            ["--exclude-plan", "-p", "hi"],
+            ["--allow-plans", "-p", "hi"],
+            ["--prefer-plan", "-p", "hi"],
+            ["pick", "--exclude-plan"],
+            ["pick", "--exclude-plan", "--allow-free"],
+            ["pick", "--exclude-plan", ""],
+            ["pick", "--exclude-plan="],
+            ["pick", "--exclude-plan=-p"],
+            ["pick", "--allow-plans"],
+            ["pick", "--allow-plans", "--model", "gemini-4-neon-high"],
+            ["pick", "--allow-plans", ""],
+            ["pick", "--allow-plans="],
+            ["pick", "--prefer-plan"],
+            ["pick", "--prefer-plan", "--exclude-plan", "free"],
+            ["pick", "--prefer-plan=-p"],
+            ["handoff", cid, "--exclude-plan", "--no-run"],
+            ["handoff", cid, "--allow-plans", "--no-run"],
+            ["handoff", cid, "--prefer-plan", "--no-run"],
+        ]
+        for argv in bad_invocations:
+            r = self.run_agx(argv)
+            self.assertNotEqual(r.returncode, 0, f"expected non-zero for {argv}, got stdout={r.stdout!r}")
+            self.assertNotIn("FAKE_AGY_ARGS:", r.stdout, f"agy should not run for invalid {argv}")
+
+        # 2. Explicit empty string --prefer-plan "" and --prefer-plan= remain valid
+        for argv in (
+            ["pick", "--prefer-plan", "", "gemini-4-neon-high"],
+            ["pick", "--prefer-plan=", "gemini-4-neon-high"],
+        ):
+            r = self.run_agx(argv, {"AGYX_PREFER_PLAN": "free"})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.strip(), "p1")
+
+        # 3. --allow-free vs --exclude-plan free ordering: later CLI flag wins
+        # Only Free left when p1 is excluded by account name
+        r_excl_then_allow = self.run_agx(
+            ["pick", "--exclude-plan", "free", "--allow-free", "gemini-4-neon-high"],
+            {"AGYX_EXCLUDE_ACCOUNTS": "p1", "AGYX_ALLOW_FREE": "0"},
+        )
+        self.assertEqual(r_excl_then_allow.returncode, 0, r_excl_then_allow.stderr)
+        self.assertEqual(r_excl_then_allow.stdout.strip(), "f1")
+
+        r_allow_then_excl = self.run_agx(
+            ["pick", "--allow-free", "--exclude-plan", "free", "gemini-4-neon-high"],
+            {"AGYX_EXCLUDE_ACCOUNTS": "p1", "AGYX_ALLOW_FREE": "1"},
+        )
+        self.assertNotEqual(r_allow_then_excl.returncode, 0)
+        self.assertEqual(r_allow_then_excl.stdout.strip(), "")
+
+        r_excl_allow_excl = self.run_agx(
+            ["pick", "--exclude-plan", "free", "--allow-free", "--exclude-plan", "free", "gemini-4-neon-high"],
+            {"AGYX_EXCLUDE_ACCOUNTS": "p1"},
+        )
+        self.assertNotEqual(r_excl_allow_excl.returncode, 0)
+
+        # --exclude-plan free,pro --allow-free removes free while keeping pro excluded
+        r_keep_pro_excl = self.run_agx(
+            ["pick", "--exclude-plan", "free,pro", "--allow-free", "gemini-4-neon-high"]
+        )
+        self.assertEqual(r_keep_pro_excl.returncode, 0, r_keep_pro_excl.stderr)
+        self.assertEqual(r_keep_pro_excl.stdout.strip(), "f1")
+
+        # Same ordering in cmd_run
+        r_run_allow_then_excl = self.run_agx(
+            ["-a", "auto", "--allow-free", "--exclude-plan", "free", "-p", "hi"],
+            {"AGYX_EXCLUDE_ACCOUNTS": "p1"},
+        )
+        self.assertNotEqual(r_run_allow_then_excl.returncode, 0)
+
+    def test_resolve_agy_strictly_readonly_zero_writes(self) -> None:
+        ro_parent = self.tmp / "ro_parent"
+        ro_parent.mkdir()
+        nonexistent_pool = ro_parent / "never_created_pool"
+        ro_parent.chmod(0o555)
+        try:
+            r1 = self.run_agx(["resolve-agy"], {"AGYX_ROOT": str(nonexistent_pool)})
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertEqual(r1.stdout.strip(), str(self.fake_agy))
+            self.assertFalse(nonexistent_pool.exists())
+
+            r2 = self.run_agx(["resolve-agy", "acct_ro"], {"AGYX_ROOT": str(nonexistent_pool)})
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertEqual(r2.stdout.strip(), str(self.fake_agy))
+            self.assertFalse(nonexistent_pool.exists())
+
+            r3 = self.run_agx(["resolve-agy", "--help"], {"AGYX_ROOT": str(nonexistent_pool)})
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            self.assertIn("AGYX_AGY_RESOLVER", r3.stdout)
+            self.assertFalse(nonexistent_pool.exists())
+        finally:
+            ro_parent.chmod(0o755)
+
+    def test_proc_live_count_includes_patched_agy_dash_binaries(self) -> None:
+        future = "2099-01-01T00:00:00Z"
+        u_busy = make_account(
+            self.pool,
+            "u_busy",
+            plan="Google AI Ultra",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+            last_used=10,
+        )
+        make_account(
+            self.pool,
+            "u_idle",
+            plan="Google AI Ultra",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+            last_used=20,
+        )
+        # Without active processes, older last_used (u_busy) wins LRU
+        r_before = self.run_agx(["pick", "--prefer-plan", "ultra", "gemini-4-neon-high"])
+        self.assertEqual(r_before.returncode, 0, r_before.stderr)
+        self.assertEqual(r_before.stdout.strip(), "u_busy")
+
+        # Launch a real background process whose argv[0] basename starts with "agy-" and HOME=u_busy/home
+        sleep_bin = "/bin/sleep" if os.path.exists("/bin/sleep") else "/usr/bin/sleep"
+        proc_env = dict(os.environ)
+        proc_env["HOME"] = str(u_busy / "home")
+        patched_proc = subprocess.Popen(
+            [str(self.tmp / "agy-patched-custom"), "30"],
+            executable=sleep_bin,
+            env=proc_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        # Also launch an unrelated process with same HOME to prove non-agy processes are not counted
+        unrelated_proc = subprocess.Popen(
+            [str(self.tmp / "other-worker"), "30"],
+            executable=sleep_bin,
+            env=proc_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            # Wait briefly until /proc/<pid>/cmdline is visible
+            for _ in range(20):
+                if Path(f"/proc/{patched_proc.pid}/cmdline").is_file():
+                    break
+                time.sleep(0.05)
+
+            r_during = self.run_agx(["pick", "--prefer-plan", "ultra", "--explain", "gemini-4-neon-high"])
+            self.assertEqual(r_during.returncode, 0, r_during.stderr)
+            self.assertEqual(r_during.stdout.strip(), "u_idle")
+            # u_busy should show LIVE=1 (patched agy-* counted, unrelated process ignored)
+            busy_lines = [ln for ln in r_during.stderr.splitlines() if ln.startswith("u_busy")]
+            self.assertEqual(len(busy_lines), 1, r_during.stderr)
+            cols = busy_lines[0].split()
+            self.assertEqual(cols[5], "1", f"expected LIVE=1 for u_busy, got line: {busy_lines[0]}")
+        finally:
+            for p in (patched_proc, unrelated_proc):
+                p.terminate()
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait(timeout=5)
+
+    def test_mark_atomic_write_error_check_and_pool_pause(self) -> None:
+        future = "2099-01-01T00:00:00Z"
+        acc = make_account(
+            self.pool,
+            "acct_mark",
+            plan="Google AI Ultra",
+            usage_rows=[("Gemini Models", "Five Hour", "100%", future)],
+        )
+
+        # 1. Atomic writes leave zero leftover temp files
+        r429 = self.run_agx(["mark", "acct_mark", "429", "gemini-4-neon-high"])
+        self.assertEqual(r429.returncode, 0, r429.stderr)
+        self.assertTrue((acc / "last_429.gemini").is_file())
+        self.assertTrue((acc / "status").read_text(encoding="utf-8").startswith("exhausted:gemini:"))
+        self.assertEqual(list(acc.glob(".*.tmp.*")), [])
+
+        # 2. Write failure (read-only account dir) returns non-zero cleanly
+        if os.geteuid() != 0:
+            acc.chmod(0o555)
+            try:
+                self.assertNotEqual(self.run_agx(["mark", "acct_mark", "429", "claude"]).returncode, 0)
+                self.assertNotEqual(self.run_agx(["mark", "acct_mark", "bad", "err"]).returncode, 0)
+                self.assertNotEqual(self.run_agx(["mark", "acct_mark", "ok"]).returncode, 0)
+            finally:
+                acc.chmod(0o700)
+
+        # 3. Normal mark bad NEVER writes PAUSED
+        r_bad = self.run_agx(["mark", "acct_mark", "bad", "license_missing"])
+        self.assertEqual(r_bad.returncode, 0, r_bad.stderr)
+        self.assertFalse((self.pool / "PAUSED").exists())
+
+        # 4. mark --pool-pause writes PAUSED atomically and blocks subsequent runs
+        r_pp1 = self.run_agx(["mark", "--pool-pause", "TOS_VIOLATION on acct_mark"])
+        self.assertEqual(r_pp1.returncode, 0, r_pp1.stderr)
+        paused_file = self.pool / "PAUSED"
+        self.assertTrue(paused_file.is_file())
+        self.assertIn("TOS_VIOLATION on acct_mark", paused_file.read_text(encoding="utf-8"))
+        self.assertEqual(list(self.pool.glob(".PAUSED.tmp.*")), [])
+
+        r_blocked = self.run_agx(["-a", "auto", "-p", "hi"])
+        self.assertNotEqual(r_blocked.returncode, 0)
+        self.assertIn("已暂停", r_blocked.stderr)
+
+        # 5. mark _pool paused also writes PAUSED atomically
+        paused_file.unlink()
+        r_pp2 = self.run_agx(["mark", "_pool", "paused", "TOS_VIOLATION via _pool"])
+        self.assertEqual(r_pp2.returncode, 0, r_pp2.stderr)
+        self.assertTrue(paused_file.is_file())
+        self.assertIn("TOS_VIOLATION via _pool", paused_file.read_text(encoding="utf-8"))
+        self.assertEqual(list(self.pool.glob(".PAUSED.tmp.*")), [])
+
 
 class AgxCompanionToolsTests(unittest.TestCase):
     def setUp(self) -> None:

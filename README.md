@@ -124,8 +124,9 @@ agx ls
 | `AGYX_PICK_STRATEGY` | `spread` | `spread` 动态加权轮转；`order` 按 `order` 文件固定顺序用尽再换 |
 | `AGYX_ULTRA_WEIGHT` / `AGYX_PRO_WEIGHT` | `20.0` / `1.0` | Ultra 与 Pro 套餐容量权重（匹配 20 倍真实额度差） |
 | `AGYX_PREFER_PLAN` | 空 | 留空为全池加权轮转；支持单值（如 `pro`）或逗号分隔有序多档（如 `ultra,pro`，严格先 Ultra 档内分流，全不可用才兜底 Pro）；CLI `--prefer-plan` 覆盖 |
-| `AGYX_EXCLUDE_PLANS` | 空 | 逗号分隔的排除套餐列表（如 `free` 或 `free,unknown`）；CLI `--exclude-plan` 覆盖 |
-| `AGYX_ALLOW_FREE` | `1` | 默认允许 Free 兜底；设 `0` 等价于排除 `free`（无非 Free 账号时明确报错不落 Free）；CLI `--allow-free` 可覆写 |
+| `AGYX_ALLOW_PLANS` | 空 | 逗号分隔的套餐白名单（如 `ultra,pro`），仅允许已明确识别为列表内套餐的账号，自动排除 Free 与未知套餐；CLI `--allow-plans` 覆盖 |
+| `AGYX_EXCLUDE_PLANS` | 空 | 逗号分隔的排除套餐列表（如 `free` 或 `free,unknown`）；排除 `free` 时对未知套餐默认 fail-closed；CLI `--exclude-plan` 覆盖 |
+| `AGYX_ALLOW_FREE` | `1` | 默认允许 Free 兜底；设 `0` 等价于排除 `free` 且对未知套餐 fail-closed；CLI `--allow-free` 与 `--exclude-plan free` 按先后顺序以后出现者为准 |
 | `AGYX_MIN_PCT` | `2` | 目标模型组任一未到期窗口剩余 ≤ 该百分比视为耗尽 |
 | `AGYX_COOLDOWN_MIN` | `15` | 触发 429 后该模型组的短冷却分钟数（`0` 关闭） |
 | `AGYX_REFRESH_MIN` | `30` | 额度缓存超过该分钟数时 `auto` 选号先自动刷新 `/usage`（`0` 关闭） |
@@ -187,8 +188,9 @@ agx -a <账号名> [agy 参数...]
 # 查看当前自动选号结果与全池实时排位明细
 agx pick --explain [模型名]
 
-# 临时限定优先套餐（支持单值或有序多档 ultra,pro + 排除 free）
+# 临时限定优先套餐（支持单值或有序多档 ultra,pro + 白名单/排除 free）
 agx pick --prefer-plan pro --explain gemini-4-neon-high
+agx pick --prefer-plan ultra,pro --allow-plans ultra,pro --explain gemini-4-neon-high
 agx pick --prefer-plan ultra,pro --exclude-plan free --explain gemini-4-neon-high
 ```
 
