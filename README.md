@@ -124,6 +124,8 @@ agx ls
 | `AGYX_AGY` | `~/.local/bin/agy`（回退 `PATH`） | `agy` 可执行文件路径 |
 | `AGYX_PROXY` | `keep` | `keep` 沿用当前 shell 代理；也可固定指定如 `http://127.0.0.1:7890` |
 | `AGYX_NO_PROXY` | `localhost,127.0.0.1,::1,10.0.0.0/8` | 固定代理时的直连列表 |
+| `AGYX_HAKIMI_MODE` | `auto` | 哈基米地区补丁路由：`auto` 仅标记账号走补丁（地区失败自动标记+重建+同号重试）；`on` 全池走共享补丁副本；`off` 关闭内置路由 |
+| `AGYX_HAKIMI_DIR` / `AGYX_HAKIMI_BIN` | `~/Code/antigravity-hakimi` / `$AGYX_ROOT/bin/agy-hakimi` | 哈基米源码 checkout 与全池共享补丁副本路径；另有 `AGYX_HAKIMI_PATCHER` / `AGYX_HAKIMI_ANALYZER` / `AGYX_HAKIMI_AUTO_UPDATE_PATCHER` |
 | `AGYX_PICK_STRATEGY` | `spread` | `spread` 动态加权轮转；`order` 按 `order` 文件固定顺序用尽再换 |
 | `AGYX_ULTRA_WEIGHT` / `AGYX_PRO_WEIGHT` | `20.0` / `1.0` | Ultra 与 Pro 套餐容量权重（匹配 20 倍真实额度差） |
 | `AGYX_PREFER_PLAN` | 空 | 留空为全池加权轮转；支持单值（如 `pro`）或逗号分隔有序多档（如 `ultra,pro`，严格先 Ultra 档内分流，全不可用才兜底 Pro）；CLI `--prefer-plan` 覆盖 |
@@ -257,14 +259,36 @@ cp -p ~/.gemini/antigravity-cli/antigravity-oauth-token.bak \
       ~/.gemini/antigravity-cli/antigravity-oauth-token
 ```
 
-### 5. 风控与暂停恢复
+### 5. 地区不可用自动修复（内置哈基米补丁）
+
+部分 Google 账号即使走支持地区的出口，服务端仍返回 `Account ineligible: ... not currently available in your location`。agx 内置 [cli117/antigravity-hakimi](https://github.com/cli117/antigravity-hakimi) 的 CLI 地区补丁集成（Linux x86-64/arm64）：补丁改写 `agy` 的 `authclient.checkFreeTierEligibility` / `ValidateAndOnboardAccount` 资格分支，只作用于二进制，账号隔离仍由各账号 `HOME` 完成，因此全池共用一个补丁副本 `$AGYX_ROOT/bin/agy-hakimi`。
+
+```bash
+agx hakimi status                 # 查看补丁副本指纹状态、补丁工具与账号路由标记
+agx hakimi enable <名字>          # 手动标记账号并立即构建/刷新补丁副本
+agx hakimi disable <名字>         # 取消路由标记（保留补丁副本）
+agx hakimi ensure [名字]          # 按当前共用 agy 指纹确保副本就绪（一致时秒回，不重建）
+agx hakimi rebuild [名字]         # 强制重建
+agx hakimi update                 # ff-only 更新 ~/Code/antigravity-hakimi 源码后重建
+```
+
+自动闭环（`AGYX_HAKIMI_MODE=auto`，默认）：
+
+1. 任意 `agx` 调用（含 `models` / `usage` / `plan` 探测）的日志扫描到地区类失败时，自动写入 `$AGYX_ROOT/accounts/<名字>/hakimi` 标记；
+2. `bin/agy-hakimi` 持文件锁从当前共用 `agy` 复制临时副本、应用哈基米补丁、用 `scripts/cli-unlock.js` 校验 `status=patched` 后原子替换共享副本并写指纹状态；任一步失败保留旧副本并明确报错；
+3. 同一次调用用补丁副本对同一账号重试一次（重试扫描忽略 `bad` 短路）；成功后状态恢复 `ok`，后续所有 agx / agx-web / agx-appeal-watch 调用直接路由补丁副本；
+4. 共用 `agy` 升级导致补丁模式失配时，管理器默认自动 `git pull --ff-only` 更新哈基米源码并重试一次（`AGYX_HAKIMI_AUTO_UPDATE_PATCHER=0` 可关）；上游通常在新版 agy 发布后一两天内适配。
+
+`agx sync-default` 会自动排除带哈基米标记的账号，避免把其 token 同步给未打补丁的宿主机默认 `agy`。显式设置 `AGYX_AGY` 时所有哈基米路由与自愈均跳过（手动覆盖/测试优先）；旧的外部 `AGYX_AGY_RESOLVER` 钩子仍保留兼容。
+
+### 6. 风控与暂停恢复
 
 - 单次运行的日志中若出现 `TOS_VIOLATION` 或 `violation of Terms of Service`，该账号会标记为 `bad:` 并自动写入 `$AGYX_ROOT/PAUSED` 暂停整池；人工确认后运行 `agx resume` 恢复。
 - 单账号自身无有效许可（`valid license of this product` / `SUBSCRIPTION_REQUIRED` / `#3501`）或资格不符（`UNSUPPORTED_LOCATION`、地区限制、年龄未验证、`VALIDATION_REQUIRED`、`invalid_grant`）只将该账号标为 `bad:` 隔离出池，不暂停整池；`-a auto` 启动/预检或非交互 `-p` 阶段命中此类单号报错会自动隔离并切换到下一个可用账号。
 - 429 额度耗尽按模型组隔离（`exhausted:gemini` / `exhausted:claude` / `exhausted:argon`），只过滤该模型组并写入对应冷却文件 `last_429.<组>`，不影响其他模型组。
 - `scan_logs` 基于运行前记录的日志文件起始字节偏移与时间戳，仅扫描本次运行新增的日志内容（已标 `bad` 账号及早于 `agx resume` 的过期进程不再重复写入 `PAUSED`），不会因历史长日志或后台 `writeTrajectoryAcls` 偶发 429 产生误判。
 
-### 6. 配套小工具
+### 7. 配套小工具
 
 #### `agx-web`：本地浏览器登录与隔离实测面板
 

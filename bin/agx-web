@@ -72,6 +72,33 @@ ACC_ROOT = POOL_ROOT / "accounts"
 TOKEN_FILE = POOL_ROOT / "web.token"
 _default_agy = f"{REAL_HOME}/.local/bin/agy"
 AGY_BIN = os.environ.get("AGYX_AGY") or (_default_agy if Path(_default_agy).exists() else (shutil.which("agy") or _default_agy))
+
+
+def agy_bin_for_account(acct: str) -> str:
+    """Marker-aware binary routing, matching `agx`'s built-in hakimi integration.
+
+    Accounts with an enabled ``$POOL_ROOT/accounts/<acct>/hakimi`` marker use the
+    pool-shared antigravity-hakimi patched copy (kept fresh by
+    ``agx hakimi enable`` / the agx auto-heal path). Explicit AGYX_AGY wins.
+    """
+    if os.environ.get("AGYX_AGY"):
+        return AGY_BIN
+    if os.uname().sysname != "Linux" and os.environ.get("AGYX_HAKIMI_FORCE") != "1":
+        return AGY_BIN
+    marker = POOL_ROOT / "accounts" / acct / "hakimi"
+    try:
+        if marker.is_file():
+            enabled = False
+            for ln in marker.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if ln.strip().split("=", 1)[0] == "enabled":
+                    enabled = ln.strip().split("=", 1)[1].strip() in ("1", "true", "yes")
+            patched = POOL_ROOT / "bin" / "agy-hakimi"
+            if enabled and patched.is_file() and os.access(patched, os.X_OK):
+                return str(patched)
+    except OSError:
+        pass
+    return AGY_BIN
+
 _default_agx = f"{REAL_HOME}/.local/bin/agx"
 AGX_BIN = os.environ.get("AGX_BIN") or (_default_agx if Path(_default_agx).exists() else (shutil.which("agx") or str(Path(__file__).resolve().with_name("agx"))))
 PROXY = os.environ.get("AGYX_PROXY", "keep")
@@ -224,7 +251,7 @@ def run_isolated_agy(acct, args, timeout=55):
             "NO_PROXY": NO_PROXY,
         })
     return subprocess.run(
-        [AGY_BIN, *args],
+        [agy_bin_for_account(acct), *args],
         cwd="/tmp",
         env=env,
         stdin=subprocess.DEVNULL,

@@ -59,6 +59,28 @@ DEFAULT_WATCHLIST_FILE = POOL_ROOT / "watchlist.txt"
 AGY_BIN = os.environ.get("AGYX_AGY") or (
     str(REAL_HOME / ".local/bin/agy") if (REAL_HOME / ".local/bin/agy").exists() else (shutil.which("agy") or "agy")
 )
+
+
+def agy_bin_for_account(acct: str) -> str:
+    """Marker-aware binary routing matching `agx`'s built-in hakimi integration."""
+    if os.environ.get("AGYX_AGY"):
+        return AGY_BIN
+    if os.uname().sysname != "Linux" and os.environ.get("AGYX_HAKIMI_FORCE") != "1":
+        return AGY_BIN
+    marker = ACC_ROOT / acct / "hakimi"
+    try:
+        if marker.is_file():
+            enabled = False
+            for ln in marker.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if ln.strip().split("=", 1)[0] == "enabled":
+                    enabled = ln.strip().split("=", 1)[1].strip() in ("1", "true", "yes")
+            patched = POOL_ROOT / "bin" / "agy-hakimi"
+            if enabled and patched.is_file() and os.access(patched, os.X_OK):
+                return str(patched)
+    except OSError:
+        pass
+    return AGY_BIN
+
 PROXY = os.environ.get("AGYX_PROXY", "keep")
 NO_PROXY = os.environ.get("AGYX_NO_PROXY", "localhost,127.0.0.1,::1,10.0.0.0/8")
 
@@ -126,7 +148,7 @@ def probe_account(acct: str) -> tuple[bool, str, str, str]:
     log_dir = str(ACC_ROOT / acct / "home/.gemini/antigravity-cli/log")
     try:
         r = subprocess.run(
-            [AGY_BIN, "-p", "Reply with exactly: OK"],
+            [agy_bin_for_account(acct), "-p", "Reply with exactly: OK"],
             cwd="/tmp",
             env=env,
             stdin=subprocess.DEVNULL,
@@ -145,7 +167,7 @@ def probe_account(acct: str) -> tuple[bool, str, str, str]:
         usage_tsv = ""
         try:
             ru = subprocess.run(
-                [AGY_BIN, "-p", "/usage"],
+                [agy_bin_for_account(acct), "-p", "/usage"],
                 cwd="/tmp",
                 env=env,
                 stdin=subprocess.DEVNULL,
