@@ -42,7 +42,13 @@
 #   AGYX_ALLOW_FREE：默认 1（允许 Free 兜底）；设 0 等价于排除 free 且对未知套餐默认 fail-closed（除非刷新确认非排除套餐）；CLI --allow-free / --exclude-plan free 按先后顺序以后出现者为准
 #   agyx pause [原因] | resume                  整池暂停 / 恢复
 #   agyx env 名字                               打印该账号的环境变量（给别的脚本用）
-#   agyx resolve-agy [名字]                     打印该账号对应的 agy 可执行文件路径（agx 自身严格零写盘只读；外部 AGYX_AGY_RESOLVER 须遵守只读无副作用契约）
+#   agyx resolve-agy [名字]                     打印该账号对应的 agy 可执行文件路径（内置哈基米路由命中时返回补丁副本；
+#                                               外部 AGYX_AGY_RESOLVER 仍优先于默认 agy，须遵守只读无副作用契约）
+#   agyx hakimi <status|enable|disable|ensure|rebuild|update> [名字] [--json]
+#                                               内置 antigravity-hakimi 地区补丁集成：维护账号池共享补丁副本
+#                                               $ROOT/bin/agy-hakimi（按当前共用 agy 自适应重建+校验），按账号标记路由；
+#                                               运行中检测到「地区不支持」时自动标记该号、重建补丁并用补丁副本同号重试一次。
+#                                               AGYX_HAKIMI_MODE=auto（默认：仅被标记/检测到的账号走补丁）| on（全池走补丁）| off
 #   agyx mark 名字 <429|exhausted|bad|ok> [模型|组|原因]
 #   agyx mark --pool-pause [原因] | _pool paused [原因]
 #                                               原子写盘标记账号 429/耗尽冷却、隔离 bad（绝不暂停整池）、恢复 ok，或显式触发整池熔断写入 PAUSED（供外部调度器调用）
@@ -54,6 +60,8 @@
 #   agyx plugin <list|install|enable|disable|remove> [...]
 #                                               管理可选插件（目录 ${AGYX_PLUGIN_DIR:-~/.config/agx/plugins}；安装默认关闭，仅启用插件生效）
 #   AGYX_PROXY：默认 keep（沿用当前 shell 代理）；可设为 http://127.0.0.1:7890 等固定出口，或写入 ~/.config/agx/config.env
+#   AGYX_HAKIMI_MODE：auto（默认，地区失败自愈后仅该账号走哈基米补丁）| on（全池账号都走共享补丁副本）| off（关闭内置补丁路由）
+#   AGYX_HAKIMI_DIR / AGYX_HAKIMI_BIN / AGYX_HAKIMI_PATCHER / AGYX_HAKIMI_ANALYZER：覆盖哈基米源码、补丁副本与工具路径（默认 ~/Code/antigravity-hakimi）
 # 选号规则（auto）：默认 spread 按 (套餐权重×剩余额度)/(1+活跃会话数) + LRU 动态轮转（设为 order 时按固定顺序用尽再换）；
 #   并发默认不限；要限时设 AGYX_PER_ACCOUNT=N，占满就等，不换号。
 # 风控：一次运行的日志里出现 TOS_VIOLATION 时，把该号标 bad 并暂停整池，只能人工 resume；账号自身无有效许可（#3501 / SUBSCRIPTION_REQUIRED）或资格不符仅标该号 bad。
@@ -108,10 +116,91 @@ if [ -z "$AGY" ]; then
 		AGY="$(command -v agy 2>/dev/null || echo "$REAL_HOME/.local/bin/agy")"
 	fi
 fi
-# 解析账号对应的 agy 可执行文件路径：agx 自身严格只读（零写盘）；
-# 若配置了外部 AGYX_AGY_RESOLVER 可执行程序，该外部钩子须遵守只读无副作用契约，仅向 stdout 输出可执行路径。
+# 脚本自身所在目录（经 ~/.local/bin/agx 软链调用时解析到仓库真实路径，用于找同目录 bin/agy-hakimi）
+AGX_SELF_PATH="${BASH_SOURCE[0]:-$0}"
+if readlink -f "$AGX_SELF_PATH" >/dev/null 2>&1; then
+	AGX_SELF_DIR="$(dirname "$(readlink -f "$AGX_SELF_PATH")")"
+else
+	AGX_SELF_DIR="$(cd "$(dirname "$AGX_SELF_PATH")" 2>/dev/null && pwd -P || echo "$REAL_HOME/.local/bin")"
+fi
+HAKIMI_MANAGER="${AGYX_HAKIMI_MANAGER:-$AGX_SELF_DIR/agy-hakimi}"
+
+# ---------- 内置 antigravity-hakimi 地区补丁集成 ----------
+# 补丁只改 agy 二进制的地区/Free-tier 资格分支，与账号凭据无关，所以全池共用一个补丁副本；
+# 哪些账号走补丁由 $ACC/<名字>/hakimi 标记决定（地区失败自愈时自动写入，也可 agx hakimi enable 手动）。
+HAKIMI_MODE="${AGYX_HAKIMI_MODE:-auto}"
+case "$HAKIMI_MODE" in auto | on | off) ;; *) HAKIMI_MODE=auto ;; esac
+
+hakimi_linux() { [ "$(uname -s 2>/dev/null)" = Linux ]; }
+# 生产只在 Linux 自动启用；AGYX_HAKIMI_FORCE=1 供跨平台测试注入
+hakimi_host_supported() { hakimi_linux || [ "${AGYX_HAKIMI_FORCE:-0}" = 1 ]; }
+hakimi_marker() { printf '%s\n' "$ACC/$1/hakimi"; }
+hakimi_marker_enabled() {
+	local m v
+	m="$(hakimi_marker "$1")"
+	[ -f "$m" ] || return 1
+	v="$(sed -n 's/^enabled=//p' "$m" 2>/dev/null | tail -1 | tr -d '[:space:]')"
+	[ "$v" != "0" ] && [ "$v" != "false" ] && [ "$v" != "no" ]
+}
+# 该账号本次解析是否应路由到补丁副本：显式 AGYX_AGY 最高优先（测试/手动覆盖）；非 Linux 默认不启用
+hakimi_routing_active() {
+	[ -z "${AGYX_AGY:-}" ] || return 1
+	hakimi_host_supported || return 1
+	[ "$HAKIMI_MODE" != off ] || return 1
+	[ "$HAKIMI_MODE" = on ] && return 0
+	hakimi_marker_enabled "$1"
+}
+hakimi_is_region_reason() {
+	case "${1:-}" in
+		*地区* | *UNSUPPORTED_LOCATION* | "*not currently available in your location*" | *location*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+# 调用管理器确保补丁副本就绪；stdout 只输出副本路径，诊断走 stderr。
+# 入参 $1 为账号名（可选，仅传给管理器做日志/标记用途；补丁副本本身全池共享）。
+hakimi_ensure_bin() {
+	local acct="${1:-}"
+	[ -x "$HAKIMI_MANAGER" ] || { say "hakimi 管理器不存在或不可执行：$HAKIMI_MANAGER" >&2; return 1; }
+	local -a margs=(ensure --source "$AGY")
+	[ -n "$acct" ] && margs+=(--account "$acct")
+	AGYX_ROOT="$ROOT" AGYX_REAL_HOME="$REAL_HOME" AGYX_PROXY="${AGYX_PROXY:-keep}" \
+		"$HAKIMI_MANAGER" "${margs[@]}"
+}
+hakimi_mark_enable() {
+	local a="$1" m tmp
+	m="$(hakimi_marker "$a")"
+	mkdir -p "$ACC/$a" || return 1
+	tmp="$(mktemp "$ACC/$a/.hakimi.XXXXXX")" || return 1
+	{
+		echo "enabled=1"
+		echo "mode=$HAKIMI_MODE"
+		echo "reason=region"
+		echo "created=$(now)"
+	} > "$tmp"
+	chmod 600 "$tmp"
+	mv -f "$tmp" "$m"
+}
+hakimi_mark_disable() {
+	local a="$1" m
+	m="$(hakimi_marker "$a")"
+	if [ -f "$m" ]; then
+		mv -f "$m" "$m.disabled-$(date +%Y%m%d%H%M%S)" 2>/dev/null || rm -f "$m"
+	fi
+}
+
+# 解析账号对应的 agy 可执行文件路径：
+# 1) 内置哈基米路由命中（标记账号或 AGYX_HAKIMI_MODE=on）→ 池内共享补丁副本（管理器按需重建）；
+# 2) 外部 AGYX_AGY_RESOLVER 钩子（保留兼容，须向 stdout 输出路径）；
+# 3) 默认共用 agy（AGYX_AGY 显式指定时直接用它）。
 agy_for_account() {
-	local a="$1" resolver="${AGYX_AGY_RESOLVER:-}" resolved=""
+	local a="$1" resolver="${AGYX_AGY_RESOLVER:-}" resolved="" hb=""
+	if hakimi_routing_active "$a"; then
+		if hb="$(hakimi_ensure_bin "$a")" && [ -n "$hb" ] && [ -x "$hb" ]; then
+			printf '%s\n' "$hb"
+			return 0
+		fi
+		say "hakimi 地区补丁准备失败（账号 $a），本次回退默认 agy；可运行 agx hakimi status 查看原因"
+	fi
 	if [ -z "${AGYX_AGY:-}" ] && [ -n "$resolver" ] && [ -x "$resolver" ]; then
 		resolved=$("$resolver" "$a" "$AGY") || return 1
 		[ -n "$resolved" ] && { printf '%s\n' "$resolved"; return 0; }
@@ -1374,6 +1463,8 @@ PY
 
 SCAN_RESULT="ok"
 SCAN_REASON=""
+# 哈基米自愈同号重试时置 1：本次扫描忽略 status 已是 bad 的 ALREADY_BAD 短路，按新日志重新判定
+SCAN_FORCE="${SCAN_FORCE:-0}"
 
 scan_logs() {
 	local a="$1" snap_file="$2" model="${3:-}" d cur_status out kind fpath hit group reason
@@ -1382,6 +1473,7 @@ scan_logs() {
 	d="$(acct_home "$a")/.gemini/antigravity-cli/log"
 	[ -d "$d" ] && [ -f "$snap_file" ] || return 0
 	cur_status=$(status_of "$a")
+	[ "${SCAN_FORCE:-0}" = 1 ] && cur_status="ok"
 	out=$(python3 -I - "$d" "$snap_file" "$cur_status" "$ROOT/RESUMED_AT" \
 		"$POOL_BAD_RE" "$ACCT_BAD_RE" "$EXHAUST_LINE_RE" "$EXHAUST_IGNORE_RE" "$EXHAUST_RE" <<'PY'
 import re, sys
@@ -2045,7 +2137,7 @@ cmd_run() {
 	[[ "$max_retries" =~ ^[0-9]+$ ]] || max_retries=5
 	local prompt_retry_sec="${AGYX_PROMPT_RETRY_SEC:-120}"
 	local startup_retry_sec="${AGYX_STARTUP_RETRY_SEC:-30}"
-	local attempt=0 prev_acct="" excl_accts="${AGYX_EXCLUDE_ACCOUNTS:-}" tried_accts=""
+	local attempt=0 prev_acct="" excl_accts="${AGYX_EXCLUDE_ACCOUNTS:-}" tried_accts="" HAKIMI_REPAIRED=""
 
 	while :; do
 		if [ "$auto_mode" -eq 1 ]; then
@@ -2152,6 +2244,7 @@ cmd_run() {
 		local rc=$?
 		exec 9>&- || true
 		scan_logs "$acct" "$before_list" "$model" || true
+		SCAN_FORCE=0
 		rm -f "$before_list"
 		local elapsed=$(( $(date +%s) - run_t0 ))
 
@@ -2160,6 +2253,24 @@ cmd_run() {
 			return $rc
 		fi
 		if [ "$SCAN_RESULT" = "acct_bad" ]; then
+			# 哈基米地区补丁自愈：地区类失败 → 写账号标记 → 确保共享补丁副本 → 同号重试一次。
+			# 显式 -a 与 -a auto 都先走这条；每账号每次 agx 调用最多自愈一次，失败再走原有隔离/切号。
+			if hakimi_is_region_reason "$SCAN_REASON" && [ "${HAKIMI_REPAIRED:-}" != "$acct" ] && \
+				[ "$HAKIMI_MODE" != off ] && hakimi_host_supported && [ -z "${AGYX_AGY:-}" ]; then
+				local heal_err="$ACC/$acct/.hakimi-heal.err" stf
+				if hakimi_mark_enable "$acct" && hakimi_ensure_bin "$acct" >/dev/null 2>"$heal_err"; then
+					HAKIMI_REPAIRED="$acct"
+					SCAN_FORCE=1
+					stf="$ACC/$acct/status"
+					if [ -f "$stf" ]; then
+						cp -p "$stf" "$ACC/$acct/status.bak-$(date +%Y%m%d%H%M%S)-hakimi-heal" 2>/dev/null || true
+					fi
+					echo "ok" > "$stf"
+					say "检测到 $acct 地区不可用（$SCAN_REASON）：已启用哈基米地区补丁并就绪补丁 CLI，用补丁副本重试本次调用（每账号每次仅一次）"
+					continue
+				fi
+				say "哈基米补丁自愈未成功（$(tail -n 1 "$heal_err" 2>/dev/null)）；按既有隔离/切号流程处理"
+			fi
 			if [ "$auto_mode" -eq 0 ]; then
 				say "显式指定的账号 $acct 不可用（$SCAN_REASON），已标为 bad；未自动切号，请改用 -a auto 或指定其他账号"
 				rc=$((rc ? rc : 1))
@@ -3118,6 +3229,21 @@ PY
 	if [ -n "$res_excl_csv" ]; then
 		eff_excl_accts="${eff_excl_accts:+${eff_excl_accts},}${res_excl_csv}"
 	fi
+	# 内置哈基米补丁路由的账号依赖补丁副本，宿主机默认 agy 未打补丁，sync-default 不得选它们同步 token
+	local hakimi_excl_csv="" _ha _hm
+	if [ "$HAKIMI_MODE" != off ] && hakimi_host_supported; then
+		for _hm in "$ACC"/*/hakimi; do
+			[ -f "$_hm" ] || continue
+			_ha="$(basename "$(dirname "$_hm")")"
+			if hakimi_marker_enabled "$_ha"; then
+				hakimi_excl_csv="${hakimi_excl_csv:+$hakimi_excl_csv,}$_ha"
+			fi
+		done
+		if [ -n "$hakimi_excl_csv" ]; then
+			eff_excl_accts="${eff_excl_accts:+${eff_excl_accts},}${hakimi_excl_csv}"
+			[ "$json_out" -eq 1 ] || say "已自动排除启用哈基米地区补丁的账号（其 token 只能配合补丁副本使用）：$hakimi_excl_csv"
+		fi
+	fi
 
 	# 非 dry-run 且开启缓存刷新时，若当前账号兼容且未被排除，先复核其过期缓存防基于陈旧数据误保号；
 	# 始终显式透传 sync-default 自身解析后的 min_pct，绝不被宿主机环境 AGYX_MIN_PCT 静默覆盖。
@@ -3569,11 +3695,102 @@ PY
 	esac
 }
 
+# ---------- 哈基米地区补丁集成管理 ----------
+cmd_hakimi() {
+	local sub="${1:-status}"
+	shift || true
+	local a="" json_out=0
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--json) json_out=1; shift ;;
+			-a | --account) a="${2:-}"; shift 2 ;;
+			--account=*) a="${1#*=}"; shift ;;
+			-h | --help)
+				cat <<'EOF'
+用法：
+  agx hakimi status [--json]              查看补丁副本、补丁工具与各账号路由标记
+  agx hakimi enable <名字>                标记账号走哈基米补丁并立即构建/刷新共享补丁副本
+  agx hakimi disable <名字>               取消账号的补丁路由标记（保留补丁副本）
+  agx hakimi ensure [名字]                按当前共用 agy 指纹确保补丁副本就绪（快速路径不重建）
+  agx hakimi rebuild [名字]               忽略指纹强制重建补丁副本
+  agx hakimi update                       ff-only 更新 ~/Code/antigravity-hakimi 源码并重建
+说明：
+  - 补丁副本全池共享：$ROOT/bin/agy-hakimi；账号隔离仍由各账号 HOME 完成。
+  - AGYX_HAKIMI_MODE=auto（默认）：仅被标记账号走补丁；运行中检测到地区失败会自动标记+重建+同号重试一次。
+  - AGYX_HAKIMI_MODE=on：全池账号都走补丁副本；=off：关闭内置路由（外部 AGYX_AGY_RESOLVER 仍生效）。
+  - 补丁工具默认在 ~/Code/antigravity-hakimi（cli117/antigravity-hakimi）；agy 升级导致模式失配时，
+    管理器会在 AGYX_HAKIMI_AUTO_UPDATE_PATCHER=1（默认）时自动 ff-only 更新上游并重试一次。
+EOF
+				return 0 ;;
+			*)
+				# 位置参数即账号名（enable/disable/ensure/rebuild 均可带）
+				if [ -z "$a" ]; then a="$1"; shift; else die "hakimi 多余参数：$1"; fi ;;
+		esac
+	done
+	case "$sub" in
+		status)
+			if [ "$json_out" -eq 1 ]; then
+				"$HAKIMI_MANAGER" status --json
+				return $?
+			fi
+			say "哈基米集成：模式=$HAKIMI_MODE；主机=$(uname -s 2>/dev/null || echo unknown)；管理器=$HAKIMI_MANAGER（$([ -x "$HAKIMI_MANAGER" ] && echo 可执行 || echo 不可执行)）"
+			if [ -d "$ACC" ]; then
+				local found=0 _hm _ha _en
+				for _hm in "$ACC"/*/hakimi; do
+					[ -f "$_hm" ] || continue
+					found=1
+					_ha="$(basename "$(dirname "$_hm")")"
+					[ "$(hakimi_marker_enabled "$_ha" && echo enabled || echo disabled)" = enabled ] && _en="启用" || _en="停用"
+					say "  路由标记：$_ha（$_en，状态 $(status_of "$_ha" 2>/dev/null || echo 未知)）"
+				done
+				[ "$found" -eq 0 ] && say "  暂无账号标记；地区失败自愈会自动标记，或用 agx hakimi enable <名字> 手动启用"
+			else
+				say "  账号池目录不存在：$ACC"
+			fi
+			"$HAKIMI_MANAGER" status
+			;;
+		enable)
+			[ -n "$a" ] || die "用法：agx hakimi enable <名字>"
+			[[ "$a" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "账号名格式不对：$a"
+			[ -d "$ACC/$a" ] || die "账号不在池中：$a（$ACC/$a 不存在）"
+			hakimi_mark_enable "$a" || die "写入哈基米标记失败：$a"
+			say "已标记 $a 走哈基米地区补丁（$HAKIMI_MODE 模式）"
+			local hb
+			if hb="$(hakimi_ensure_bin "$a")"; then
+				say "补丁副本就绪：$hb"
+			else
+				die "补丁副本构建失败；标记已写入，下次 agx 调用会重试；可运行 agx hakimi status 查看原因"
+			fi
+			;;
+		disable)
+			[ -n "$a" ] || die "用法：agx hakimi disable <名字>"
+			[[ "$a" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "账号名格式不对：$a"
+			hakimi_mark_disable "$a"
+			say "已取消 $a 的哈基米补丁路由（旧标记文件保留为 *.disabled-*，补丁副本未删除）"
+			;;
+		ensure)
+			hakimi_ensure_bin "$a"
+			;;
+		rebuild)
+			[ -x "$HAKIMI_MANAGER" ] || die "hakimi 管理器不存在或不可执行：$HAKIMI_MANAGER"
+			AGYX_ROOT="$ROOT" AGYX_REAL_HOME="$REAL_HOME" AGYX_PROXY="${AGYX_PROXY:-keep}" \
+				"$HAKIMI_MANAGER" rebuild --source "$AGY" ${a:+--account "$a"}
+			;;
+		update)
+			[ -x "$HAKIMI_MANAGER" ] || die "hakimi 管理器不存在或不可执行：$HAKIMI_MANAGER"
+			AGYX_ROOT="$ROOT" AGYX_REAL_HOME="$REAL_HOME" AGYX_PROXY="${AGYX_PROXY:-keep}" \
+				"$HAKIMI_MANAGER" update-patcher
+			;;
+		*) die "未知 hakimi 子命令：$sub（支持 status|enable|disable|ensure|rebuild|update）" ;;
+	esac
+}
+
 # 纯只读命令分派在前，确保零写盘（不建账号池目录）
 case "${1:-}" in
 	resolve-agy) shift; cmd_resolve_agy "$@" ;;
 	sync-default) shift; cmd_sync_default "$@" ;;
 	plugin) shift; cmd_plugin "$@" ;;
+	hakimi) shift; cmd_hakimi "$@" ;;
 	-h|--help|--agyx-help) awk 'NR==1{next} /^set -u/{exit} {sub(/^# ?/,""); print}' "$0" ;;
 	--version|-v) exec "$AGY" "$@" ;;
 	ls|list) cmd_ls ;;

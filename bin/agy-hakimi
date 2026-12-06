@@ -1,0 +1,258 @@
+#!/usr/bin/env bash
+# agy-hakimi：agx 内置的 antigravity-hakimi（哈基米）地区补丁管理器。
+#
+# 为什么有这个脚本：
+#   部分 Google 账号（典型：gillinnitt@gmail.com）即使走 DevboxSG 的 SG 出口，
+#   服务端仍判定 "not currently available in your location"。cli117/antigravity-hakimi
+#   的二进制补丁会改写 agy 的 authclient 地区/Free-tier 资格分支，使这类账号可用。
+#   补丁只作用于 agy 二进制本身，账号隔离仍由各账号 HOME 完成，因此账号池只维护
+#   一个共享的补丁副本（$AGYX_ROOT/bin/agy-hakimi），被标记的账号统一路由到它。
+#
+# 子命令：
+#   ensure [--source PATH] [--account NAME] [--force]
+#       指纹（源 agy / 补丁副本的 size:mtime:ctime:inode）与状态文件一致时，
+#       直接把补丁副本路径打印到 stdout（快速路径，不重建）。
+#       否则持文件锁：从当前源 agy 复制临时副本 -> 应用 hakimi 补丁 ->
+#       Node 分析器确认 status=patched -> 原子替换目标 -> 写状态文件。
+#       任何一步失败都保留旧副本并以非 0 退出，诊断写 stderr。
+#   rebuild [--source PATH] [--account NAME]
+#       忽略指纹强制重建（等价 ensure --force）。
+#   status [--json]
+#       查看源/补丁副本版本、指纹新鲜度、补丁工具与 hakimi 源码版本。
+#   update-patcher
+#       对 $AGYX_HAKIMI_DIR 执行 git pull --ff-only（代理沿用 AGYX_PROXY），随后强制重建。
+#
+# 环境变量（生产用默认值；测试可全部覆盖）：
+#   AGYX_ROOT                       账号池根（默认 $REAL_HOME/.local/share/agy-pool）
+#   AGYX_REAL_HOME                  真实家目录（默认 getent passwd 家目录，再退 $HOME）
+#   AGYX_HAKIMI_DIR                 hakimi 源码 checkout（默认 $REAL_HOME/Code/antigravity-hakimi）
+#   AGYX_HAKIMI_BIN                 共享补丁副本目标路径（默认 $AGYX_ROOT/bin/agy-hakimi）
+#   AGYX_HAKIMI_SOURCE              未补丁源 agy（默认 $REAL_HOME/.local/bin/agy；--source 优先）
+#   AGYX_HAKIMI_PATCHER             Python 补丁脚本（默认 $AGYX_HAKIMI_DIR/unlock/agy-cli/agy-patch.py）
+#   AGYX_HAKIMI_ANALYZER            Node 分析器（默认 $AGYX_HAKIMI_DIR/scripts/cli-unlock.js）
+#   AGYX_HAKIMI_PYTHON              Python 解释器（默认 python3）
+#   AGYX_HAKIMI_NODE                Node 解释器（默认 node）
+#   AGYX_HAKIMI_AUTO_UPDATE_PATCHER 补丁模式失配时自动 ff-only 更新 hakimi 并重试一次（默认 1）
+#
+# 平台：补丁工具支持 Linux x86-64/arm64 与 macOS；agx 目前只在 Linux 自动路由本管理器。
+set -euo pipefail
+umask 077
+
+PYTHON_BIN="${AGYX_HAKIMI_PYTHON:-python3}"
+NODE_BIN="${AGYX_HAKIMI_NODE:-node}"
+
+real_home="${AGYX_REAL_HOME:-}"
+if [[ -z "$real_home" ]]; then
+	real_home="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6 || true)"
+fi
+[[ -n "$real_home" ]] || real_home="$HOME"
+
+pool_root="${AGYX_ROOT:-$real_home/.local/share/agy-pool}"
+hakimi_dir="${AGYX_HAKIMI_DIR:-$real_home/Code/antigravity-hakimi}"
+target_bin="${AGYX_HAKIMI_BIN:-$pool_root/bin/agy-hakimi}"
+source_bin="${AGYX_HAKIMI_SOURCE:-$real_home/.local/bin/agy}"
+patcher="${AGYX_HAKIMI_PATCHER:-$hakimi_dir/unlock/agy-cli/agy-patch.py}"
+analyzer="${AGYX_HAKIMI_ANALYZER:-$hakimi_dir/scripts/cli-unlock.js}"
+auto_update="${AGYX_HAKIMI_AUTO_UPDATE_PATCHER:-1}"
+
+state_file="$target_bin.state"
+lock_file="$target_bin.lock"
+
+log() { printf 'agy-hakimi: %s\n' "$*" >&2; }
+
+fingerprint() { stat -Lc '%s:%Y:%Z:%i' "$1" 2>/dev/null; }
+
+current_state() {
+	[[ -f "$target_bin" ]] || return 1
+	local sf tf
+	sf="$(fingerprint "$source_bin")" || return 1
+	tf="$(fingerprint "$target_bin")" || return 1
+	printf '%s %s\n' "$sf" "$tf"
+}
+
+hakimi_git_sha() {
+	if [[ -d "$hakimi_dir/.git" ]] && command -v git >/dev/null 2>&1; then
+		git -C "$hakimi_dir" rev-parse --short HEAD 2>/dev/null || echo unknown
+	else
+		echo unknown
+	fi
+}
+
+# 用分析器校验临时副本确实 patched；JSON 字段以 cli-unlock.js 输出为准（ok + status）。
+validate_patched() {
+	local staged="$1" json_err
+	[[ -f "$analyzer" ]] || { log "分析器不存在：$analyzer"; return 1; }
+	"$NODE_BIN" "$analyzer" --analyze --binary "$staged" --json >"$staged.analyze.json" 2>"$staged.analyze.err" || {
+		log "分析器执行失败：$(tail -n 3 "$staged.analyze.err" 2>/dev/null | tr '\n' ' ')"
+		return 1
+	}
+	"$PYTHON_BIN" -I - "$staged.analyze.json" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception as exc:  # noqa: BLE001
+    print(f"analyzer JSON 解析失败: {exc}", file=sys.stderr)
+    sys.exit(1)
+if not d.get("ok") or d.get("status") != "patched":
+    print(f"补丁校验未通过: ok={d.get('ok')} status={d.get('status')}", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+# 应用补丁；模式失配且允许自动更新 hakimi 时，ff-only 拉取上游后重试一次。
+apply_patch() {
+	local staged="$1"
+	if "$PYTHON_BIN" "$patcher" --in-place --binary "$staged" >&2; then
+		return 0
+	fi
+	log "当前补丁工具无法匹配 $source_bin 的分支模式（agy 可能已升级）"
+	if [[ "$auto_update" == "1" ]] && [[ -d "$hakimi_dir/.git" ]] && command -v git >/dev/null 2>&1; then
+		log "尝试 ff-only 更新哈基米源码：$hakimi_dir"
+		local -a gproxy=()
+		case "${AGYX_PROXY:-}" in
+			http://* | https://* | socks5://* | socks5h://*) gproxy=(-c "http.proxy=$AGYX_PROXY" -c "https.proxy=$AGYX_PROXY") ;;
+		esac
+		if git "${gproxy[@]}" -C "$hakimi_dir" pull --ff-only >&2; then
+			log "哈基米源码已更新到 $(hakimi_git_sha)，重试补丁"
+			cp -p "$source_bin" "$staged"
+			"$PYTHON_BIN" "$patcher" --in-place --binary "$staged" >&2
+			return $?
+		fi
+		log "哈基米源码 git 更新失败；可手动检查 $hakimi_dir 后重试"
+	fi
+	return 1
+}
+
+do_ensure() {
+	local force="${1:-0}"
+	[[ -f "$source_bin" ]] || { log "缺少源 agy：$source_bin"; return 1; }
+	[[ -f "$patcher" ]] || { log "缺少哈基米补丁脚本：$patcher（设置 AGYX_HAKIMI_DIR 或先更新/克隆 antigravity-hakimi）"; return 1; }
+	[[ -f "$analyzer" ]] || { log "缺少哈基米分析器：$analyzer"; return 1; }
+	mkdir -p "$(dirname "$target_bin")"
+
+	exec 8>"$lock_file"
+	flock -x 8
+
+	if [[ "$force" != "1" ]] && [[ -f "$state_file" ]]; then
+		local want got
+		want="$(cat "$state_file" 2>/dev/null || true)"
+		got="$(current_state || true)"
+		if [[ -n "$got" && "$want" == "$got" ]]; then
+			printf '%s\n' "$target_bin"
+			return 0
+		fi
+	fi
+
+	local staged_bin staged_state
+	staged_bin="$(mktemp "$(dirname "$target_bin")/.$(basename "$target_bin").XXXXXX")"
+	staged_state=""
+	cleanup() {
+		[[ -z "$staged_bin" ]] || rm -f "$staged_bin" "$staged_bin.analyze.json" "$staged_bin.analyze.err"
+		[[ -z "$staged_state" ]] || rm -f "$staged_state"
+	}
+	trap cleanup EXIT
+
+	cp -p "$source_bin" "$staged_bin"
+	if ! apply_patch "$staged_bin"; then
+		log "补丁应用失败；保留旧副本（若存在）：$target_bin"
+		return 1
+	fi
+	if ! validate_patched "$staged_bin"; then
+		log "补丁后校验失败；保留旧副本（若存在）：$target_bin"
+		return 1
+	fi
+	rm -f "$staged_bin.analyze.json" "$staged_bin.analyze.err"
+	chmod 700 "$staged_bin"
+	mv -f "$staged_bin" "$target_bin"
+	staged_bin=""
+
+	staged_state="$(mktemp "$(dirname "$state_file")/.$(basename "$state_file").XXXXXX")"
+	current_state > "$staged_state"
+	chmod 600 "$staged_state"
+	mv -f "$staged_state" "$state_file"
+	staged_state=""
+	trap - EXIT
+	cleanup
+	log "已生成/刷新共享地区补丁副本：$target_bin（源 $( "$source_bin" --version 2>/dev/null | head -1 || echo '?') -> 补丁 $("$target_bin" --version 2>/dev/null | head -1 || echo '?')，hakimi $(hakimi_git_sha)）"
+	printf '%s\n' "$target_bin"
+}
+
+do_status() {
+	local as_json="${1:-0}" src_ver tgt_ver state_fresh="missing"
+	src_ver="$("$source_bin" --version 2>/dev/null | head -1 || echo unknown)"
+	if [[ -x "$target_bin" ]]; then
+		tgt_ver="$("$target_bin" --version 2>/dev/null | head -1 || echo unknown)"
+		if [[ -f "$state_file" ]] && [[ "$(cat "$state_file" 2>/dev/null || true)" == "$(current_state || true)" ]]; then
+			state_fresh="fresh"
+		else
+			state_fresh="stale"
+		fi
+	else
+		tgt_ver="missing"
+	fi
+	local patcher_ok="no" analyzer_ok="no" dir_ok="no"
+	[[ -f "$patcher" ]] && patcher_ok="yes"
+	[[ -f "$analyzer" ]] && analyzer_ok="yes"
+	[[ -d "$hakimi_dir" ]] && dir_ok="yes"
+	local sha; sha="$(hakimi_git_sha)"
+	if [[ "$as_json" == "1" ]]; then
+		PYTHON_BIN="$PYTHON_BIN" "$PYTHON_BIN" -I - \
+			"$source_bin" "$src_ver" "$target_bin" "$tgt_ver" "$state_fresh" \
+			"$patcher" "$patcher_ok" "$analyzer" "$analyzer_ok" \
+			"$hakimi_dir" "$dir_ok" "$sha" <<'PY'
+import json, os, sys
+keys = ["source", "source_version", "target", "target_version", "state",
+        "patcher", "patcher_ok", "analyzer", "analyzer_ok", "hakimi_dir",
+        "hakimi_dir_ok", "hakimi_sha"]
+print(json.dumps(dict(zip(keys, sys.argv[1:])), ensure_ascii=False, indent=2))
+PY
+	else
+		cat <<EOF
+agy-hakimi 地区补丁管理器
+  hakimi 源码 : $hakimi_dir (存在=$dir_ok, 提交=$sha)
+  补丁工具    : $patcher (存在=$patcher_ok)
+  校验分析器  : $analyzer (存在=$analyzer_ok)
+  源 agy      : $source_bin ($src_ver)
+  补丁副本    : $target_bin ($tgt_ver)
+  指纹状态    : $state_fresh（fresh=与源/副本指纹一致；stale=agy 已升级或副本缺失，ensure 会重建）
+  自动更新    : AGYX_HAKIMI_AUTO_UPDATE_PATCHER=$auto_update
+EOF
+	fi
+}
+
+main() {
+	local cmd="${1:-ensure}"
+	shift || true
+	local source_override="" force=0 as_json=0 account=""
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+			--source) source_override="$2"; shift 2 ;;
+			--source=*) source_override="${1#*=}"; shift ;;
+			--account) account="$2"; shift 2 ;;
+			--account=*) account="${1#*=}"; shift ;;
+			--force) force=1; shift ;;
+			--json) as_json=1; shift ;;
+			-h|--help)
+				sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
+				return 0 ;;
+			*) log "未知参数：$1"; return 2 ;;
+		esac
+	done
+	[[ -n "$source_override" ]] && source_bin="$source_override"
+	case "$cmd" in
+		ensure) do_ensure "$force" ;;
+		rebuild) do_ensure 1 ;;
+		status) do_status "$as_json" ;;
+		update-patcher)
+			[[ -d "$hakimi_dir/.git" ]] || { log "$hakimi_dir 不是 git checkout，无法更新"; return 1; }
+			local -a gproxy=()
+			case "${AGYX_PROXY:-}" in
+				http://* | https://* | socks5://* | socks5h://*) gproxy=(-c "http.proxy=$AGYX_PROXY" -c "https.proxy=$AGYX_PROXY") ;;
+			esac
+			git "${gproxy[@]}" -C "$hakimi_dir" pull --ff-only
+			do_ensure 1 ;;
+		*) log "未知子命令：$cmd（支持 ensure|rebuild|status|update-patcher）"; return 2 ;;
+	esac
+}
+
+main "$@"
