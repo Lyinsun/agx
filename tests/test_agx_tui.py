@@ -277,6 +277,40 @@ class AgxTuiTests(unittest.TestCase):
         a_c_wk = mk(c5=0.0, c5_disabled=True, c5_reset="", cw=0.0, cw_reset=r_6d)
         self.assertEqual(self.mod.select_primary_reset(a_c_wk, now, "claude"), (f"周{loc_6d}", "exhausted"))
 
+    def test_format_reset_pair_shows_both_windows(self) -> None:
+        now = self.now_dt
+        r_2h15 = (now + datetime.timedelta(hours=2, minutes=15)).isoformat().replace("+00:00", "Z")
+        r_1h = (now + datetime.timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+        r_5d3h = (now + datetime.timedelta(days=5, hours=3)).isoformat().replace("+00:00", "Z")
+        r_6d1h = (now + datetime.timedelta(days=6, hours=1)).isoformat().replace("+00:00", "Z")
+        date_5d = (now + datetime.timedelta(days=5, hours=3)).astimezone().strftime("%m-%d")
+        date_6d = (now + datetime.timedelta(days=6, hours=1)).astimezone().strftime("%m-%d")
+
+        def mk(**kw):
+            base = dict(
+                name="a", idx=0, email="a@example.com", plan_raw="Google AI Ultra",
+                plan_short="Ultra", plan_rank=0, weight=20.0,
+                status_raw="ok", status_kind="ok", status_short="ok",
+            )
+            base.update(kw)
+            return self.mod.AccountInfo(**base)
+
+        # Gemini: 5h countdown + weekly date-only (>=24h) in one labeled cell
+        a = mk(g5=60.0, gw=85.0, g5_reset=r_2h15, gw_reset=r_5d3h)
+        self.assertEqual(self.mod.format_reset_pair(a, now, "gemini"), f"5h:2h15m 周:{date_5d}")
+
+        # Exhausted weekly with missing reset -> 周:未知; healthy 5h keeps its own slot
+        a_miss = mk(g5=80.0, gw=0.0, g5_reset=r_1h, gw_reset="")
+        self.assertEqual(self.mod.format_reset_pair(a_miss, now, "gemini"), "5h:1h 周:未知")
+
+        # Full windows with epoch placeholders -> '-' slots (epoch rejected as invalid)
+        a_full = mk(g5=100.0, gw=100.0, g5_reset="1970-01-01T00:00:00Z", gw_reset="1970-01-01T00:00:00Z")
+        self.assertEqual(self.mod.format_reset_pair(a_full, now, "gemini"), "5h:- 周:-")
+
+        # Claude group uses c5/cw fields
+        a_c = mk(c5=30.0, cw=70.0, c5_reset=r_2h15, cw_reset=r_6d1h)
+        self.assertEqual(self.mod.format_reset_pair(a_c, now, "claude"), f"5h:2h15m 周:{date_6d}")
+
     def test_wide_and_narrow_screen_rendering_and_width_bounds(self) -> None:
         now = datetime.datetime.now(datetime.timezone.utc).replace(second=0, microsecond=0)
         r_2h15 = (now + datetime.timedelta(hours=2, minutes=15)).isoformat().replace("+00:00", "Z")
@@ -284,6 +318,7 @@ class AgxTuiTests(unittest.TestCase):
         r_5d = (now + datetime.timedelta(days=5, hours=3)).isoformat().replace("+00:00", "Z")
         r_6d = (now + datetime.timedelta(days=6, hours=1)).isoformat().replace("+00:00", "Z")
         loc_5d = (now + datetime.timedelta(days=5, hours=3)).astimezone().strftime("%m-%d %H:%M")
+        loc_6d = (now + datetime.timedelta(days=6, hours=1)).astimezone().strftime("%m-%d %H:%M")
 
         make_tui_account(
             self.pool,
@@ -319,7 +354,8 @@ class AgxTuiTests(unittest.TestCase):
             tui.rebuild_view()
             self.assertEqual(tui.reset_group, "gemini")
 
-            # Wide screen (140x30): reset column shown, zero overflow
+            # Wide screen (140x30): reset column shown, zero overflow.
+            # Paired reset cell shows both 5h countdown and weekly date.
             win_wide = FakeCursesWindow(30, 140, self.mod.str_width)
             tui.draw(win_wide, now_dt=now)
             self.assertEqual(win_wide.overflow_errors, [])
@@ -327,10 +363,11 @@ class AgxTuiTests(unittest.TestCase):
             self.assertIn("重置(G)", hdr_wide)
             all_wide = "\n".join(win_wide.row_text(y) for y in range(30))
             self.assertIn("5h:2h15m", all_wide)
-            self.assertIn(f"周{loc_5d}", all_wide)
+            self.assertIn(f"周:{loc_5d[:5]}", all_wide)
             self.assertIn("停/0%", all_wide)
 
-            # Toggle to Claude group: header switches to 重置(C) and shows Claude 5h reset
+            # Toggle to Claude group: header switches to 重置(C) and paired
+            # cell shows Claude 5h reset + Claude weekly date.
             tui.toggle_reset_group()
             self.assertEqual(tui.reset_group, "claude")
             tui.draw(win_wide, now_dt=now)
@@ -338,6 +375,7 @@ class AgxTuiTests(unittest.TestCase):
             self.assertIn("重置(C)", win_wide.row_text(2))
             all_claude = "\n".join(win_wide.row_text(y) for y in range(30))
             self.assertIn("5h:45m", all_claude)
+            self.assertIn(f"周:{loc_6d[:5]}", all_claude)
 
             # Model arg starting with Claude defaults to claude reset_group
             tui_c = self.mod.AgxTui(model="claude-sonnet-5-5-high", pick_mode=True)
@@ -553,9 +591,15 @@ class AgxTuiTests(unittest.TestCase):
             timeout=15,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
+        # 配对重置列同时显示两个窗口：耗尽且无重置的周窗口仍 fail-closed 标「周:未知」，
+        # 5h 窗口的倒计时只出现在它自己的「5h:」标签槽位（不再是单主列的回退显示）。
         self.assertIn("周:未知", r.stdout)
-        self.assertNotIn("5h:1h", r.stdout)
-        self.assertNotIn("5h:59m", r.stdout)
+        wk_rows = [ln for ln in r.stdout.splitlines() if "wk_no_rst" in ln]
+        self.assertEqual(len(wk_rows), 1, r.stdout)
+        wk_row = wk_rows[0]
+        self.assertIn("周:未知", wk_row)
+        self.assertRegex(wk_row, r"5h:(<1m|\d+m|\d+h\d*m|\d+h)\s+周:未知")
+        self.assertNotIn("5h:未知", wk_row)
 
     def test_parse_usage_tsv_strict_window_names_and_malformed_rows_ignored(self) -> None:
         now = self.now_dt

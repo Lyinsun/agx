@@ -612,6 +612,42 @@ def select_primary_reset(
     return "-", "none"
 
 
+def format_reset_pair(acct: "AccountInfo", now_dt: datetime.datetime, group: str = "gemini") -> str:
+    """Main-table reset cell showing BOTH the 5h and weekly window resets.
+
+    The single-primary cell (select_primary_reset) only surfaces the most
+    urgent window; this paired form keeps the two windows explicitly labeled,
+    e.g. ``5h:2h15m 周:12-09``. A limited window without a valid reset shows
+    ``未知`` (fail-closed, matching select_primary_reset); a full window with
+    no reset shows ``-``.
+    """
+    if group == "claude":
+        p5, d5, r5 = acct.c5, acct.c5_disabled, acct.c5_reset
+        pw, dw, rw = acct.cw, acct.cw_disabled, acct.cw_reset
+    else:
+        p5, d5, r5 = acct.g5, acct.g5_disabled, acct.g5_reset
+        pw, dw, rw = acct.gw, acct.gw_disabled, acct.gw_reset
+
+    def _slot(p: float | None, disabled: bool, iso: str, *, weekly: bool) -> str:
+        limited = disabled or (p is not None and p <= MIN_PCT)
+        dt = parse_reset_dt(iso)
+        if dt is None:
+            return "未知" if limited else "-"
+        if now_dt.tzinfo is None:
+            now = now_dt.replace(tzinfo=datetime.timezone.utc)
+        else:
+            now = now_dt
+        if dt <= now:
+            return "待刷"
+        if weekly and (dt - now).total_seconds() >= 24 * 3600:
+            return dt.astimezone().strftime("%m-%d")
+        return _fmt_short_countdown(iso, now_dt)
+
+    h5 = _slot(p5, d5, r5, weekly=False)
+    wk = _slot(pw, dw, rw, weekly=True)
+    return f"5h:{h5} 周:{wk}"
+
+
 def compute_table_layout(max_x: int) -> dict[str, Any]:
     """Compute responsive column visibility and widths guaranteed not to exceed max_x."""
     show_cache = max_x >= 68
@@ -624,7 +660,10 @@ def compute_table_layout(max_x: int) -> dict[str, Any]:
     w_stat = 12
     w_g = 11
     w_c = 11 if show_claude else 0
-    w_reset = 13 if show_reset else 0
+    # 宽屏用配对列同时显示 5h+周重置（format_reset_pair，约 17 显示列）；
+    # 窄屏保持 13 宽的单主重置（select_primary_reset）。
+    reset_pair = bool(show_reset and max_x >= 120)
+    w_reset = (20 if reset_pair else 13) if show_reset else 0
     w_live = 5
     w_avail = 6 if show_avail else 0
     w_age = 6 if show_cache else 0
@@ -639,6 +678,7 @@ def compute_table_layout(max_x: int) -> dict[str, Any]:
         "show_claude": show_claude,
         "show_reset": show_reset,
         "show_avail": show_avail,
+        "reset_pair": reset_pair,
         "w_num": w_num,
         "w_name": w_name,
         "w_plan": w_plan,
@@ -1427,6 +1467,7 @@ class AgxTui:
         show_claude = layout["show_claude"]
         show_reset = layout["show_reset"]
         show_cache = layout["show_cache"]
+        reset_pair = layout["reset_pair"]
         w_num = layout["w_num"]
         w_name = layout["w_name"]
         w_plan = layout["w_plan"]
@@ -1477,6 +1518,10 @@ class AgxTui:
                 g_txt = fmt_quota_pair(r.g5, r.gw, r.g5_disabled, r.gw_disabled)
                 c_txt = fmt_quota_pair(r.c5, r.cw, r.c5_disabled, r.cw_disabled)
                 rst_txt, rst_sev = select_primary_reset(r, now_dt, self.reset_group)
+                if reset_pair:
+                    rst_cell = format_reset_pair(r, now_dt, self.reset_group)
+                else:
+                    rst_cell = rst_txt
                 age_txt = fmt_age(r.usage_mtime, now_s)
                 if r.usage_mtime and (now_s - r.usage_mtime) > 24 * 3600:
                     age_txt += "!"
@@ -1493,7 +1538,7 @@ class AgxTui:
                     if show_claude:
                         row_parts.append(fit_text(c_txt, w_c))
                     if show_reset:
-                        row_parts.append(fit_text(rst_txt, w_reset))
+                        row_parts.append(fit_text(rst_cell, w_reset))
                     row_parts.append(fit_text(str(r.live) if r.live else "-", w_live, "right"))
                     if show_avail:
                         row_parts.append(fit_text(f"{r.avail:.2f}", w_avail, "right"))
@@ -1514,7 +1559,7 @@ class AgxTui:
                         c_min = min([v for v in (r.c5, r.cw) if v is not None], default=None)
                         safe_addstr(stdscr, ry, cx, fit_text(c_txt, w_c), self.pct_attr(c_min)); cx += w_c + 1
                     if show_reset:
-                        safe_addstr(stdscr, ry, cx, fit_text(rst_txt, w_reset), self.reset_attr(rst_sev)); cx += w_reset + 1
+                        safe_addstr(stdscr, ry, cx, fit_text(rst_cell, w_reset), self.reset_attr(rst_sev)); cx += w_reset + 1
                     live_attr = curses.color_pair(2) if r.live >= 4 else (curses.color_pair(4) if r.live > 0 else curses.A_DIM)
                     safe_addstr(stdscr, ry, cx, fit_text(str(r.live) if r.live else "-", w_live, "right"), live_attr); cx += w_live + 1
                     if show_avail:
@@ -1780,12 +1825,12 @@ def print_snapshot(model: str = "") -> int:
     print(f"AGX 账号池概览 | 总计:{len(items)} 可用:{usable_cnt} 待补刷:{stale_cnt} 不可用:{bad_cnt} | 首选:{auto_pick} | 代理:{proxy_label}{'✓' if proxy_ok else '✗'}")
     if paused:
         print(f"⚠ PAUSED: {paused}")
-    print(f"{'#':>2} {fit_text('账号', 20)} {fit_text('套餐', 6)} {fit_text('状态', 13)} {fit_text('Gemini5h/周', 11)} {fit_text('Claude5h/周', 11)} {fit_text(reset_hdr, 13)} {'LIVE':>4} {'评分':>6} {'缓存':>5}")
+    print(f"{'#':>2} {fit_text('账号', 20)} {fit_text('套餐', 6)} {fit_text('状态', 13)} {fit_text('Gemini5h/周', 11)} {fit_text('Claude5h/周', 11)} {fit_text(reset_hdr + ' 5h/周', 20)} {'LIVE':>4} {'评分':>6} {'缓存':>5}")
     for i, r in enumerate(ranked, 1):
         g_txt = fmt_quota_pair(r.g5, r.gw, r.g5_disabled, r.gw_disabled)
         c_txt = fmt_quota_pair(r.c5, r.cw, r.c5_disabled, r.cw_disabled)
-        rst_txt, _ = select_primary_reset(r, now_dt, reset_group)
-        print(f"{i:2d} {fit_text(r.name, 20)} {fit_text(r.plan_short, 6)} {fit_text(r.status_short, 13)} {fit_text(g_txt, 11)} {fit_text(c_txt, 11)} {fit_text(rst_txt, 13)} {r.live:4d} {r.avail:6.2f} {fit_text(fmt_age(r.usage_mtime, now_s), 5, 'right')}")
+        rst_pair = format_reset_pair(r, now_dt, reset_group)
+        print(f"{i:2d} {fit_text(r.name, 20)} {fit_text(r.plan_short, 6)} {fit_text(r.status_short, 13)} {fit_text(g_txt, 11)} {fit_text(c_txt, 11)} {fit_text(rst_pair, 20)} {r.live:4d} {r.avail:6.2f} {fit_text(fmt_age(r.usage_mtime, now_s), 5, 'right')}")
     return 0
 
 
