@@ -118,10 +118,21 @@ if [ -z "$AGY" ]; then
 fi
 # 脚本自身所在目录（经 ~/.local/bin/agx 软链调用时解析到仓库真实路径，用于找同目录 bin/agy-hakimi）
 AGX_SELF_PATH="${BASH_SOURCE[0]:-$0}"
+agx_real_dir() { # 输出脚本真实所在目录（兼容无 readlink -f 的 macOS BSD readlink）
+	local p="$1" d t k
+	for k in 1 2 3 4 5 6 7 8; do
+		[ -L "$p" ] || break
+		d="$(dirname "$p")"
+		t="$(readlink "$p" 2>/dev/null || true)"
+		[ -n "$t" ] || break
+		case "$t" in /*) p="$t" ;; *) p="$d/$t" ;; esac
+	done
+	cd "$(dirname "$p")" 2>/dev/null && pwd -P
+}
 if readlink -f "$AGX_SELF_PATH" >/dev/null 2>&1; then
 	AGX_SELF_DIR="$(dirname "$(readlink -f "$AGX_SELF_PATH")")"
 else
-	AGX_SELF_DIR="$(cd "$(dirname "$AGX_SELF_PATH")" 2>/dev/null && pwd -P || echo "$REAL_HOME/.local/bin")"
+	AGX_SELF_DIR="$(agx_real_dir "$AGX_SELF_PATH" || echo "$REAL_HOME/.local/bin")"
 fi
 HAKIMI_MANAGER="${AGYX_HAKIMI_MANAGER:-$AGX_SELF_DIR/agy-hakimi}"
 
@@ -132,8 +143,9 @@ HAKIMI_MODE="${AGYX_HAKIMI_MODE:-auto}"
 case "$HAKIMI_MODE" in auto | on | off) ;; *) HAKIMI_MODE=auto ;; esac
 
 hakimi_linux() { [ "$(uname -s 2>/dev/null)" = Linux ]; }
-# 生产只在 Linux 自动启用；AGYX_HAKIMI_FORCE=1 供跨平台测试注入
-hakimi_host_supported() { hakimi_linux || [ "${AGYX_HAKIMI_FORCE:-0}" = 1 ]; }
+# Linux 与 macOS(arm64) 均自动启用内置补丁（hakimi 补丁器含 Mach-O 适配）；AGYX_HAKIMI_FORCE=1 可强制
+hakimi_darwin() { [ "$(uname -s 2>/dev/null)" = Darwin ]; }
+hakimi_host_supported() { hakimi_linux || hakimi_darwin || [ "${AGYX_HAKIMI_FORCE:-0}" = 1 ]; }
 hakimi_marker() { printf '%s\n' "$ACC/$1/hakimi"; }
 hakimi_marker_enabled() {
 	local m v
@@ -142,7 +154,7 @@ hakimi_marker_enabled() {
 	v="$(sed -n 's/^enabled=//p' "$m" 2>/dev/null | tail -1 | tr -d '[:space:]')"
 	[ "$v" != "0" ] && [ "$v" != "false" ] && [ "$v" != "no" ]
 }
-# 该账号本次解析是否应路由到补丁副本：显式 AGYX_AGY 最高优先（测试/手动覆盖）；非 Linux 默认不启用
+# 该账号本次解析是否应路由到补丁副本：显式 AGYX_AGY 最高优先（测试/手动覆盖）；非 Linux/macOS 默认不启用
 hakimi_routing_active() {
 	[ -z "${AGYX_AGY:-}" ] || return 1
 	hakimi_host_supported || return 1
@@ -2085,9 +2097,14 @@ take_slot() { # 占一个该账号的并发位，fd 9 持有到进程结束；PE
 	[ "$PER_ACCOUNT" -gt 0 ] 2>/dev/null || return 0
 	while :; do
 		for i in $(seq 1 "$PER_ACCOUNT"); do
-			exec 9>"$ACC/$a/.slot.$i"
-			flock -n 9 && return 0
-			exec 9>&-
+			slot="$ACC/$a/.slot.$i"
+			if command -v flock >/dev/null 2>&1; then
+				exec 9>"$slot"
+				if flock -n 9; then return 0; fi
+				exec 9>&-
+			else
+				if shlock -f "$slot" -p "$$" 2>/dev/null; then return 0; fi
+			fi
 		done
 		sleep 5
 	done

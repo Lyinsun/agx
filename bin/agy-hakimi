@@ -34,7 +34,7 @@
 #   AGYX_HAKIMI_NODE                Node 解释器（默认 node）
 #   AGYX_HAKIMI_AUTO_UPDATE_PATCHER 补丁模式失配时自动 ff-only 更新 hakimi 并重试一次（默认 1）
 #
-# 平台：补丁工具支持 Linux x86-64/arm64 与 macOS；agx 目前只在 Linux 自动路由本管理器。
+# 平台：补丁工具支持 Linux x86-64/arm64 与 macOS；agx 在 Linux 与 macOS(arm64) 自动路由本管理器（2026-12-06 起）。
 set -euo pipefail
 umask 077
 
@@ -60,7 +60,13 @@ lock_file="$target_bin.lock"
 
 log() { printf 'agy-hakimi: %s\n' "$*" >&2; }
 
-fingerprint() { stat -Lc '%s:%Y:%Z:%i' "$1" 2>/dev/null; }
+fingerprint() {
+	# 跨平台指纹：Linux GNU stat(-c)；macOS BSD stat(-f)，均为 size:mtime:ctime:inode
+	if stat -Lc '%s:%Y:%Z:%i' "$1" 2>/dev/null; then
+		return 0
+	fi
+	stat -Lf '%z:%m:%c:%i' "$1" 2>/dev/null
+}
 
 current_state() {
 	[[ -f "$target_bin" ]] || return 1
@@ -123,6 +129,23 @@ apply_patch() {
 	return 1
 }
 
+# 跨平台排他锁：Linux 用 flock(1)；macOS 无 flock，用系统自带 shlock（PID 锁，stale 自动回收）
+acquire_lock() {
+	local lock_file="$1" i
+	if command -v flock >/dev/null 2>&1; then
+		exec 8>"$lock_file"
+		flock -x 8
+		return $?
+	fi
+	for i in $(seq 1 3600); do
+		if shlock -f "$lock_file" -p "$$" 2>/dev/null; then
+			return 0
+		fi
+		sleep 1
+	done
+	return 1
+}
+
 do_ensure() {
 	local force="${1:-0}"
 	[[ -f "$source_bin" ]] || { log "缺少源 agy：$source_bin"; return 1; }
@@ -130,8 +153,7 @@ do_ensure() {
 	[[ -f "$analyzer" ]] || { log "缺少哈基米分析器：$analyzer"; return 1; }
 	mkdir -p "$(dirname "$target_bin")"
 
-	exec 8>"$lock_file"
-	flock -x 8
+	acquire_lock "$lock_file"
 
 	if [[ "$force" != "1" ]] && [[ -f "$state_file" ]]; then
 		local want got
