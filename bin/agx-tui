@@ -209,23 +209,36 @@ def plan_short_and_weight(plan_raw: str) -> tuple[str, float, int]:
     tokens = re.findall(r"[a-z0-9]+", plan_raw.lower())
     if not tokens:
         return "-", 0.8, 3
-    buckets: set[str] = set()
+    # 付费档位优先。trial 是付费档的试用计费状态（"Google AI Pro · Trial" -> Pro）；
+    # free/standard/starter 等档位词与付费档共存（"Starter Pro"）或多个付费桶冲突时 fail-closed。
+    paid: set[str] = set()
+    trial = False
+    tier_free = False
     for t in tokens:
         if t == "ultra":
-            buckets.add("Ultra")
+            paid.add("Ultra")
         elif t == "pro":
-            buckets.add("Pro")
+            paid.add("Pro")
         elif t == "plus":
-            buckets.add("Plus")
+            paid.add("Plus")
         elif t == "enterprise":
-            buckets.add("Ent")
+            paid.add("Ent")
         elif t in ("team", "business"):
-            buckets.add("Team")
-        elif t in ("free", "standard", "starter", "trial"):
-            buckets.add("Free")
-    if len(buckets) != 1:
+            paid.add("Team")
+        elif t == "trial":
+            trial = True
+        elif t in ("free", "standard", "starter"):
+            tier_free = True
+    if len(paid) > 1:
         return "-", 0.8, 3
-    b = next(iter(buckets))
+    if paid:
+        if tier_free:
+            return "-", 0.8, 3
+        b = next(iter(paid))
+    elif trial or tier_free:
+        b = "Free"
+    else:
+        return "-", 0.8, 3
     if b == "Ultra":
         return "Ultra", W_ULTRA, 0
     if b == "Pro":

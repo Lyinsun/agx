@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -23,6 +24,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 AGX_BIN = REPO_ROOT / "bin" / "agx"
+AGX_TUI_BIN = REPO_ROOT / "bin" / "agx-tui"
 HAKIMI_BIN = REPO_ROOT / "bin" / "agy-hakimi"
 
 LINUX = os.uname().sysname == "Linux"
@@ -45,6 +47,9 @@ fi
 logdir="$HOME/.gemini/antigravity-cli/log"
 mkdir -p "$logdir"
 if [ "$(basename "$0")" = "agy-hakimi" ]; then
+  if [ "${1:-}" = "models" ]; then
+    printf 'I1206 13:00:00 auth.go:1] authenticated successfully as adoptreg@example.com\n' > "$logdir/cli-20990102_000002.log"
+  fi
   echo "PATCHED_OK"
   exit 0
 fi
@@ -279,6 +284,94 @@ class AgxHakimiIntegrationTests(unittest.TestCase):
         self.assertNotIn("PATCHED_OK", r.stdout)
         self.assertFalse((self.acc / "hakimi").exists())
         self.assertTrue((self.acc / "status").read_text(encoding="utf-8").startswith("bad:地区不支持:"))
+
+    def test_region_bad_status_pre_heals_before_launch(self) -> None:
+        # Account already marked bad:地区 by a probe/web test before its first
+        # agx session: cmd_run must proactively enable the patch and route the
+        # very first launch to the patched binary (no failed run needed).
+        acc2 = self.pool / "accounts" / "reg2"
+        cli_dir = acc2 / "home" / ".gemini" / "antigravity-cli"
+        (cli_dir / "log").mkdir(parents=True)
+        (cli_dir / "antigravity-oauth-token").write_text("dummy-token\n", encoding="utf-8")
+        (acc2 / "status").write_text("bad:地区不支持:2026-12-05T08:01:59+0800\n", encoding="utf-8")
+        (acc2 / "email").write_text("reg2@example.com\n", encoding="utf-8")
+
+        r = self.run_agx(["-a", "reg2", "-p", "hello"])
+        self.assertEqual(r.returncode, 0, f"stdout={r.stdout!r}\nstderr={r.stderr!r}")
+        self.assertIn("PATCHED_OK", r.stdout)
+        self.assertTrue((acc2 / "hakimi").is_file())
+        self.assertEqual((acc2 / "status").read_text(encoding="utf-8").strip(), "ok")
+        self.assertTrue(list(acc2.glob("status.bak-*-hakimi-pre")))
+
+    def test_adopt_region_account_auto_patches(self) -> None:
+        # `agx adopt` on a freshly logged-in staging account whose models
+        # verification hits the region error: adopt_staging retries with the
+        # shared patched binary, then files the account with a hakimi marker.
+        staging_home = self.pool / ".staging.adopttest" / "home"
+        cli = staging_home / ".gemini" / "antigravity-cli"
+        (cli / "log").mkdir(parents=True)
+        (cli / "antigravity-oauth-token").write_text("staging-token\n", encoding="utf-8")
+
+        r = self.run_agx(["adopt"])
+        self.assertEqual(r.returncode, 0, f"stdout={r.stdout!r}\nstderr={r.stderr!r}")
+        dst = self.pool / "accounts" / "adoptreg"
+        self.assertTrue(dst.is_dir(), f"account not adopted: {r.stderr}")
+        self.assertEqual((dst / "email").read_text(encoding="utf-8").strip(), "adoptreg@example.com")
+        self.assertTrue((dst / "hakimi").is_file(), "adopted region account must get hakimi marker")
+        self.assertEqual((dst / "status").read_text(encoding="utf-8").strip(), "ok")
+        self.assertFalse((self.pool / ".staging.adopttest").exists(), "staging dir should be cleaned up")
+
+
+@unittest.skipUnless(LINUX, "plan classification runs the same bash/python on all platforms but fixtures assume Linux paths")
+class PlanClassificationTests(unittest.TestCase):
+    """'Google AI Pro · Trial' must classify as Pro, not unknown/dash."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="agx-plan-test_"))
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.pool = self.tmp / "pool"
+        acc = self.pool / "accounts" / "trialpro"
+        cli = acc / "home" / ".gemini" / "antigravity-cli"
+        (cli / "log").mkdir(parents=True)
+        (cli / "antigravity-oauth-token").write_text("dummy\n", encoding="utf-8")
+        (acc / "status").write_text("ok\n", encoding="utf-8")
+        (acc / "email").write_text("trialpro@example.com\n", encoding="utf-8")
+        (acc / "plan").write_text("Google AI Pro · Trial\n", encoding="utf-8")
+        self.env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(self.home),
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "AGYX_REAL_HOME": str(self.home),
+            "AGYX_ROOT": str(self.pool),
+            "AGYX_REFRESH_MIN": "0",
+            "AGYX_PROXY": "keep",
+        }
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_bash_ls_and_pick_classify_pro_trial(self) -> None:
+        r_ls = subprocess.run(["bash", str(AGX_BIN), "ls"], env=self.env,
+                              capture_output=True, text=True, timeout=30, cwd=str(REPO_ROOT))
+        self.assertEqual(r_ls.returncode, 0, r_ls.stderr)
+        self.assertIn("trialpro", r_ls.stdout)
+        self.assertIn("Pro", r_ls.stdout)
+        self.assertNotIn("Google A", r_ls.stdout)  # old 8-char fallback for unclassified plan
+
+        r_pick = subprocess.run(["bash", str(AGX_BIN), "pick", "--allow-plans", "pro"],
+                                env=self.env, capture_output=True, text=True, timeout=30, cwd=str(REPO_ROOT))
+        self.assertEqual(r_pick.returncode, 0, f"pick should allow Pro Trial: {r_pick.stderr}")
+        self.assertIn("trialpro", r_pick.stdout)
+
+    def test_tui_snapshot_shows_pro(self) -> None:
+        r = subprocess.run([sys.executable, str(AGX_TUI_BIN), "--snapshot"], env=self.env,
+                           capture_output=True, text=True, timeout=30, cwd=str(REPO_ROOT))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = [ln for ln in r.stdout.splitlines() if re.match(r"^\s*\d+\s+trialpro\b", ln)]
+        self.assertTrue(rows, f"trialpro table row not found in TUI snapshot:\n{r.stdout}")
+        # 套餐列必须是 Pro（修复前 "Google AI Pro · Trial" 被当成冲突桶显示 "-"）
+        self.assertRegex(rows[0], r"trialpro\s+Pro\s+ok")
 
 
 if __name__ == "__main__":

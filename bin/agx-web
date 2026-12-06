@@ -276,20 +276,65 @@ def format_usage(u_path: Path):
     return " | ".join(parts) + f" ({ts})" if parts else ""
 
 
+def _hakimi_marker_enabled(acct: str) -> bool:
+    marker = POOL_ROOT / "accounts" / acct / "hakimi"
+    try:
+        if not marker.is_file():
+            return False
+        for ln in marker.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if ln.strip().split("=", 1)[0] == "enabled":
+                return ln.strip().split("=", 1)[1].strip() in ("1", "true", "yes")
+    except OSError:
+        return False
+    return False
+
+
+def _is_region_reason(reason: str) -> bool:
+    low = (reason or "").lower()
+    return ("地区" in reason) or ("location" in low) or ("unsupported_location" in low)
+
+
 def test_account_isolated(acct: str):
     acc_dir = ACC_ROOT / acct
     st_file = acc_dir / "status"
     log_dir = str(acc_dir / "home/.gemini/antigravity-cli/log")
     if not (acc_dir / "home/.gemini/antigravity-cli/antigravity-oauth-token").exists():
         return False, "缺少登录凭据文件"
+
+    def _minimal_probe():
+        return run_isolated_agy(acct, ["-p", "Reply with exactly: OK", "--print-timeout", "40s"], timeout=50)
+
     try:
-        r_inf = run_isolated_agy(acct, ["-p", "Reply with exactly: OK", "--print-timeout", "40s"], timeout=50)
+        r_inf = _minimal_probe()
         out = (r_inf.stdout or "") + "\n" + (r_inf.stderr or "")
-        if r_inf.returncode != 0 or "OK" not in out:
+        probe_ok = r_inf.returncode == 0 and "OK" in out
+
+        # 地区限制自愈：未启用哈基米标记的账号首次测活命中地区错误时，
+        # 走与 `agx` 相同的 `agx hakimi enable`（写标记 + 构建/刷新共享补丁副本），然后用补丁副本重试一次。
+        if not probe_ok:
             reason = parse_log_reason(log_dir)
             if not reason:
                 m = re.search(r"(VALIDATION_REQUIRED|SUBSCRIPTION_REQUIRED|TOS_VIOLATION|Eligibility check failed[^\n]*|PERMISSION_DENIED[^\n]*)", out)
                 reason = m.group(1)[:100] if m else f"调用失败 (rc={r_inf.returncode})"
+            if _is_region_reason(reason) and not _hakimi_marker_enabled(acct):
+                try:
+                    en = subprocess.run(
+                        [str(AGX_BIN), "hakimi", "enable", acct],
+                        capture_output=True, text=True, timeout=120,
+                    )
+                except subprocess.TimeoutExpired:
+                    en = None
+                if en is not None and en.returncode == 0:
+                    r_inf = _minimal_probe()
+                    out = (r_inf.stdout or "") + "\n" + (r_inf.stderr or "")
+                    probe_ok = r_inf.returncode == 0 and "OK" in out
+                    if not probe_ok:
+                        reason = parse_log_reason(log_dir) or reason
+                else:
+                    err_tail = ((en.stderr if en is not None else "启用超时") or "").strip().splitlines()
+                    reason = f"地区限制且哈基米补丁自动启用失败：{err_tail[-1][:80] if err_tail else '未知错误'}"
+
+        if not probe_ok:
             short = reason.split("(")[0].replace(":", "_").replace(" ", "_")[:24]
             st_file.write_text(f"bad:{short}:{now_iso()}\n", encoding="utf-8")
             return False, reason

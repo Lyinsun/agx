@@ -503,9 +503,24 @@ adopt_staging() {
 	local s="$1" email name dst
 	mkdir -p "$s/../tmp"
 	say "验证登录（agy models，一次调用）…"
+	local adopt_hakimi=0 hb=""
 	if ! run_in "$s" "$AGY" models </dev/null >/dev/null 2>&1; then
-		say "agy models 失败，登录可能无效；临时目录保留在 $s"
-		return 1
+		# 新账号可能本身带账号级地区限制（即使走了 AGYX_PROXY 出口）：默认 agy 验证报地区错误时，
+		# 用全池共享的哈基米补丁副本重试一次；补丁副本与账号无关，staging HOME 同样适用。
+		if grep -rhE "$ACCT_BAD_RE" "$s/.gemini/antigravity-cli/log/" 2>/dev/null | grep -qE "location|地区|UNSUPPORTED_LOCATION"; then
+			say "默认 agy 验证命中地区限制，尝试哈基米补丁副本…"
+			if hb="$(hakimi_ensure_bin '' 2>/dev/null)" && [ -n "$hb" ] && [ -x "$hb" ] && \
+				run_in "$s" "$hb" models </dev/null >/dev/null 2>&1; then
+				adopt_hakimi=1
+				say "哈基米补丁副本验证通过"
+			else
+				say "哈基米补丁副本验证未通过；临时目录保留在 $s"
+				return 1
+			fi
+		else
+			say "agy models 失败，登录可能无效；临时目录保留在 $s"
+			return 1
+		fi
 	fi
 	email=$(email_in_logs "$s") || { say "日志里找不到登录邮箱，临时目录保留在 $s"; return 1; }
 	name=$(name_of_email "$email")
@@ -524,7 +539,13 @@ adopt_staging() {
 	mv "$s/.gemini/antigravity-cli/log/"* "$dst/home/.gemini/antigravity-cli/log/" 2>/dev/null
 	echo "$email" > "$dst/email"
 	local inel; inel=$(grep -rhE "$ACCT_BAD_RE|$POOL_BAD_RE" "$dst/home/.gemini/antigravity-cli/log/" 2>/dev/null | tail -1)
-	if [ -n "$inel" ]; then
+	if [ "$adopt_hakimi" -eq 1 ]; then
+		# 首次默认二进制的地区报错日志已随目录搬入，但补丁副本验证通过：
+		# 给新账号写哈基米路由标记并恢复 ok，之后所有 agx/agx-web 调用自动走补丁副本。
+		hakimi_mark_enable "$name" >/dev/null 2>&1 || true
+		echo ok > "$dst/status"
+		say "注意：$email 登录成功且命中地区限制，已自动启用哈基米补丁路由（标记 $ACC/$name/hakimi）"
+	elif [ -n "$inel" ]; then
 		echo "bad:$(reason_of "$inel"):$(now)" > "$dst/status"
 		say "注意：$email 登录成功，但 Google 判定不符合资格（$(reason_of "$inel")），已标为不可用"
 	else
@@ -533,7 +554,7 @@ adopt_staging() {
 	fi
 	[ -f "$ROOT/order" ] && ! grep -qx "$name" "$ROOT/order" && echo "$name" >> "$ROOT/order"
 	sync_home "$dst/home"
-	if [ -z "$inel" ] && [ "${AGYX_TELEMETRY_OFF:-1}" != "0" ]; then
+	if { [ -z "$inel" ] || [ "$adopt_hakimi" -eq 1 ]; } && [ "${AGYX_TELEMETRY_OFF:-1}" != "0" ]; then
 		set_account_telemetry "$name" off >/dev/null 2>&1 || true
 	fi
 	rm -rf "$(dirname "$s")"
@@ -591,10 +612,13 @@ plan_of() {
 	fi
 }
 
-# 按非字母数字词边界分词并归入唯一规范套餐桶；未识别或命中多个冲突桶（如 "Starter Pro"）一律返回 "-"（fail-closed）
+# 按非字母数字词边界分词归类套餐桶。付费档位（Ultra/Pro/Plus/Ent/Team）优先：
+# "Google AI Pro · Trial" 中 trial 是「该付费档的试用」计费状态，归 Pro；
+# 但 free/standard/starter 等档位词与付费档共存（如 "Starter Pro"）或出现两个不同付费桶时，
+# 仍按 fail-closed 返回 "-"（与 test_word_boundary_plan_normalization_and_conflict_fail_closed 对齐）。
 plan_bucket_raw() {
 	local IFS=' '
-	local low norm tok bucket="" b=""
+	local low norm tok paid="" trial=0 tier_free=0 b=""
 	low=$(lower "${1:-}")
 	[ -n "$low" ] || { printf '%s\n' "-"; return 0; }
 	norm=$(printf '%s' "$low" | LC_ALL=C tr -c 'a-z0-9' ' ')
@@ -606,18 +630,27 @@ plan_bucket_raw() {
 			plus) b="Plus" ;;
 			enterprise) b="Ent" ;;
 			team|business) b="Team" ;;
-			free|standard|starter|trial) b="Free" ;;
+			trial) trial=1 ;;
+			free|standard|starter) tier_free=1 ;;
 		esac
-		if [ -n "$b" ]; then
-			if [ -z "$bucket" ]; then
-				bucket="$b"
-			elif [ "$bucket" != "$b" ]; then
-				printf '%s\n' "-"
-				return 0
-			fi
+		[ -z "$b" ] && continue
+		if [ -z "$paid" ]; then
+			paid="$b"
+		elif [ "$paid" != "$b" ]; then
+			printf '%s\n' "-"
+			return 0
 		fi
 	done
-	printf '%s\n' "${bucket:--}"
+	if [ -n "$paid" ]; then
+		[ "$tier_free" -eq 1 ] && { printf '%s\n' "-"; return 0; }
+		printf '%s\n' "$paid"
+		return 0
+	fi
+	if [ "$trial" -eq 1 ] || [ "$tier_free" -eq 1 ]; then
+		printf '%s\n' "Free"
+	else
+		printf '%s\n' "-"
+	fi
 }
 
 plan_short() {
@@ -1127,24 +1160,36 @@ def plan_short_and_weight(plan_raw: str) -> tuple[str, float]:
     tokens = re.findall(r"[a-z0-9]+", plan_raw.lower())
     if not tokens:
         return "-", 0.8
-    buckets: set[str] = set()
+    # 付费档位优先。trial 是付费档的试用计费状态（"Google AI Pro · Trial" -> Pro）；
+    # free/standard/starter 等档位词与付费档共存（"Starter Pro"）或多个付费桶冲突时 fail-closed。
+    paid: set[str] = set()
+    trial = False
+    tier_free = False
     for t in tokens:
         if t == "ultra":
-            buckets.add("Ultra")
+            paid.add("Ultra")
         elif t == "pro":
-            buckets.add("Pro")
+            paid.add("Pro")
         elif t == "plus":
-            buckets.add("Plus")
+            paid.add("Plus")
         elif t == "enterprise":
-            buckets.add("Ent")
+            paid.add("Ent")
         elif t in ("team", "business"):
-            buckets.add("Team")
-        elif t in ("free", "standard", "starter", "trial"):
-            buckets.add("Free")
-    if len(buckets) != 1:
-        # 未识别或同时命中多个冲突套餐桶（如 "Starter Pro"）：一律 fail-closed 视作 unknown
+            paid.add("Team")
+        elif t == "trial":
+            trial = True
+        elif t in ("free", "standard", "starter"):
+            tier_free = True
+    if len(paid) > 1:
         return "-", 0.8
-    b = next(iter(buckets))
+    if paid:
+        if tier_free:
+            return "-", 0.8
+        b = next(iter(paid))
+    elif trial or tier_free:
+        b = "Free"
+    else:
+        return "-", 0.8
     if b == "Ultra":
         return "Ultra", w_ultra
     if b in ("Pro", "Plus", "Ent", "Team"):
@@ -2218,6 +2263,22 @@ cmd_run() {
 			agent|agents|changelog|help|install|mcp|mic-serve|models|plugin|plugins|remote-control|update) ;;
 			*) [ $safe = 1 ] || [ $has_skip_perm = 1 ] || run_args=(--dangerously-skip-permissions ${args[@]+"${args[@]}"}) ;;
 		esac
+		# 启动前自愈：账号已被 usage/plan/TUI 探测或网页测活标成「地区不支持」（status=bad:地区…）时，
+		# 不等本次运行再失败，先写哈基米标记并确保补丁副本，让下面的 agy_for_account 直接路由补丁。
+		if [ -z "${AGYX_AGY:-}" ] && [ "$HAKIMI_MODE" != off ] && hakimi_host_supported && [ "${HAKIMI_REPAIRED:-}" != "$acct" ]; then
+			local _pre_st; _pre_st="$(status_of "$acct")"
+			if hakimi_is_region_reason "$_pre_st"; then
+				local _pre_err="$ACC/$acct/.hakimi-heal.err" _pre_stf="$ACC/$acct/status"
+				if hakimi_mark_enable "$acct" && hakimi_ensure_bin "$acct" >/dev/null 2>"$_pre_err"; then
+					HAKIMI_REPAIRED="$acct"
+					[ -f "$_pre_stf" ] && cp -p "$_pre_stf" "$ACC/$acct/status.bak-$(date +%Y%m%d%H%M%S)-hakimi-pre" 2>/dev/null || true
+					echo "ok" > "$_pre_stf"
+					say "账号 $acct 已被标记为地区不支持：启动前自动启用哈基米补丁（共享补丁副本已就绪）"
+				else
+					say "哈基米预修复未成功（$(tail -n 1 "$_pre_err" 2>/dev/null)）；按原流程启动"
+				fi
+			fi
+		fi
 		local agy_bin; agy_bin=$(agy_for_account "$acct") || die "账号 $acct 的专用 agy 准备失败"
 		# 只有真正跑会话的调用占并发位；models、agent 这类查询子命令不占，避免被正在跑的会话卡住
 		case "$sub" in
